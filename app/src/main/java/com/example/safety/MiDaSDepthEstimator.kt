@@ -22,7 +22,8 @@ data class DepthMapResult(
     val rawRange: Float = 0f,
     val activeAccelerator: String = "CPU",
     val rawMedian: Float = 0f,
-    val rawP98: Float = 1f
+    val rawP98: Float = 1f,
+    val croppedInputBitmap: Bitmap? = null
 )
 
 interface DepthEstimator : Closeable {
@@ -138,7 +139,13 @@ class MiDaSDepthEstimator(
                 model.run(inputBuffers, outputBuffers)
                 val rawDepth = outputBuffers[0].readFloat()
 
-                normalizePercentile(rawDepth)
+                val croppedCopy = Bitmap.createBitmap(
+                    pixelBuffer,
+                    DEPTH_INPUT_SIZE,
+                    DEPTH_INPUT_SIZE,
+                    Bitmap.Config.ARGB_8888
+                )
+                normalizePercentile(rawDepth, croppedCopy)
             } catch (t: Throwable) {
                 Log.e(TAG, "MiDaS depth inference failed", t)
                 null
@@ -146,10 +153,16 @@ class MiDaSDepthEstimator(
         }
     }
 
-    private fun normalizePercentile(raw: FloatArray): DepthMapResult {
+    private fun normalizePercentile(raw: FloatArray, croppedCopy: Bitmap? = null): DepthMapResult {
         val expectedCount = DEPTH_INPUT_SIZE * DEPTH_INPUT_SIZE
         if (raw.size < expectedCount) {
-            return DepthMapResult(FloatArray(expectedCount), DEPTH_INPUT_SIZE, 0f, activeAcceleratorName)
+            return DepthMapResult(
+                depthGrid = FloatArray(expectedCount),
+                size = DEPTH_INPUT_SIZE,
+                rawRange = 0f,
+                activeAccelerator = activeAcceleratorName,
+                croppedInputBitmap = croppedCopy
+            )
         }
 
         // Sub-sample every 4th value for fast p2/p98 robust range estimation
@@ -179,7 +192,8 @@ class MiDaSDepthEstimator(
             rawRange = range,
             activeAccelerator = activeAcceleratorName,
             rawMedian = p50,
-            rawP98 = p98
+            rawP98 = p98,
+            croppedInputBitmap = croppedCopy
         )
     }
 

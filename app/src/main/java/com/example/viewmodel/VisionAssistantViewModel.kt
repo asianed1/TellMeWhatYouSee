@@ -34,6 +34,9 @@ data class AssistantUiState(
     val operatingMode: OperatingMode = OperatingMode.ON_DEMAND,
     val isTorchActive: Boolean = false,
     val isDepthModelReady: Boolean = false,
+    val isDebugViewEnabled: Boolean = true,
+    val debugSnapshotBitmap: Bitmap? = null,
+    val debugMetricsText: String? = null,
     val telemetry: SensorTelemetry = SensorTelemetry(),
     val assessmentHistory: List<HazardAssessment> = emptyList(),
     val errorMessage: String? = null
@@ -145,13 +148,15 @@ class VisionAssistantViewModel(
 
             try {
                 val telemetry = _uiState.value.telemetry
-                val assessment = withContext(Dispatchers.Default) {
-                    onDeviceSafetyEngine.analyzeFrame(
-                        targetBitmap,
-                        telemetry.aimZone,
-                        telemetry.pitchDegrees
+                val debugOutput = withContext(Dispatchers.Default) {
+                    onDeviceSafetyEngine.analyzeFrameWithDebug(
+                        bitmap = targetBitmap,
+                        aimZone = telemetry.aimZone,
+                        pitchDegrees = telemetry.pitchDegrees,
+                        renderDebugSnapshot = true
                     )
                 }
+                val assessment = debugOutput.assessment
 
                 // Multi-sensory feedback dispatch
                 feedbackController.dispatchAssessment(assessment)
@@ -163,6 +168,8 @@ class VisionAssistantViewModel(
                     isAnalyzing = false,
                     currentAssessment = assessment,
                     lastAlertText = alertDisplay,
+                    debugSnapshotBitmap = debugOutput.annotatedSnapshot,
+                    debugMetricsText = debugOutput.debugSummary,
                     assessmentHistory = newHistory
                 )
 
@@ -260,6 +267,14 @@ class VisionAssistantViewModel(
         _uiState.value = _uiState.value.copy(isTorchActive = active)
         sensorAnalyzer.updateTorchState(active)
         torchController?.invoke(active)
+    }
+
+    /**
+     * Toggles the visual debug snapshot + 3px silhouette contour panel.
+     */
+    fun toggleDebugView() {
+        val next = !_uiState.value.isDebugViewEnabled
+        _uiState.value = _uiState.value.copy(isDebugViewEnabled = next)
     }
 
     /**

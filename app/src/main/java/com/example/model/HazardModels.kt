@@ -67,7 +67,8 @@ data class HazardAssessment(
     val hasHeadOverhang: Boolean = false,
     val isOfflineEngine: Boolean = false,
     val timestampMs: Long = System.currentTimeMillis(),
-    val confidence: Float = 1.0f
+    val confidence: Float = 1.0f,
+    val debugMetricsSummary: String? = null
 ) {
     companion object {
         fun clearSafe(isOffline: Boolean = false) = HazardAssessment(

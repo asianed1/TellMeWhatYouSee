@@ -2,6 +2,7 @@ package com.example.ui
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -11,37 +12,42 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.FlashOff
 import androidx.compose.material.icons.filled.FlashOn
 import androidx.compose.material.icons.filled.Memory
-import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Stop
-import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -50,9 +56,9 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -65,10 +71,13 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -188,12 +197,15 @@ fun VisionAssistantScreen(
                 )
         )
 
+        val showDebugSnapshot = uiState.isDebugViewEnabled && uiState.debugSnapshotBitmap != null
+
         // Main UI Controls and Status
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(insets)
-                .padding(16.dp),
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.SpaceBetween
         ) {
             // TOP STATUS BAR
@@ -208,22 +220,45 @@ fun VisionAssistantScreen(
                 onStopAudio = { viewModel.stopAllSpeech() }
             )
 
-            // CENTER: HAZARD ASSESSMENT HERO BANNER
-            CenterHazardHero(
-                severity = currentSeverity,
-                alertText = uiState.lastAlertText,
-                isAnalyzing = uiState.isAnalyzing,
-                isOffline = true,
-                hasStairsDown = uiState.currentAssessment?.hasStairsDown == true,
-                hasStairsUp = uiState.currentAssessment?.hasStairsUp == true,
-                hasDropOff = uiState.currentAssessment?.hasDropOff == true,
-                hasPothole = uiState.currentAssessment?.hasPotholeOrVoid == true,
-                onTapScan = { viewModel.onUserTriggerScan() }
-            )
+            // CENTER: DEBUG SNAPSHOT (when active) + HAZARD ASSESSMENT HERO BANNER
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(vertical = 8.dp),
+                verticalArrangement = Arrangement.Center,
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                if (showDebugSnapshot) {
+                    DebugSnapshotCard(
+                        snapshot = uiState.debugSnapshotBitmap!!,
+                        metricsSummary = uiState.debugMetricsText,
+                        severity = currentSeverity,
+                        onTapScan = { viewModel.onUserTriggerScan() }
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                }
+
+                CenterHazardHero(
+                    severity = currentSeverity,
+                    alertText = uiState.lastAlertText,
+                    isAnalyzing = uiState.isAnalyzing,
+                    isOffline = true,
+                    hasStairsDown = uiState.currentAssessment?.hasStairsDown == true,
+                    hasStairsUp = uiState.currentAssessment?.hasStairsUp == true,
+                    hasDropOff = uiState.currentAssessment?.hasDropOff == true,
+                    hasPothole = uiState.currentAssessment?.hasPotholeOrVoid == true,
+                    compactMode = showDebugSnapshot,
+                    onTapScan = { viewModel.onUserTriggerScan() }
+                )
+            }
 
             // BOTTOM: OBSTACLES RADAR & SIMULATOR TEST PANEL
             BottomAssistancePanel(
                 obstacles = uiState.currentAssessment?.obstacles ?: emptyList(),
+                isDebugViewEnabled = uiState.isDebugViewEnabled,
+                onToggleDebugView = { viewModel.toggleDebugView() },
                 onSimulate = { severity, title, spoken, stairsDown, stairsUp, dropOff, pothole ->
                     viewModel.simulateHazard(
                         severity = severity,
@@ -236,6 +271,88 @@ fun VisionAssistantScreen(
                     )
                 }
             )
+        }
+    }
+}
+
+@Composable
+fun DebugSnapshotCard(
+    snapshot: Bitmap,
+    metricsSummary: String?,
+    severity: HazardSeverity,
+    onTapScan: () -> Unit
+) {
+    val frameColor = when (severity) {
+        HazardSeverity.IMMINENT_DANGER -> DangerRed
+        HazardSeverity.CAUTION -> CautionAmber
+        HazardSeverity.SAFE -> SafeGreen
+    }
+    val imageBitmap = remember(snapshot) { snapshot.asImageBitmap() }
+
+    Surface(
+        color = HighContrastSurface.copy(alpha = 0.96f),
+        shape = RoundedCornerShape(18.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(width = 2.dp, color = frameColor, shape = RoundedCornerShape(18.dp))
+            .clip(RoundedCornerShape(18.dp))
+            .clickable(onClick = onTapScan)
+            .testTag("debug_snapshot_card")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(10.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Box(
+                modifier = Modifier
+                    .sizeIn(maxWidth = 224.dp, maxHeight = 224.dp)
+                    .fillMaxWidth()
+                    .aspectRatio(1f)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Color.Black),
+                contentAlignment = Alignment.Center
+            ) {
+                Image(
+                    bitmap = imageBitmap,
+                    contentDescription = "Captured camera snapshot with adaptive 3-pixel obstacle silhouette contour",
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.fillMaxSize()
+                )
+
+                Surface(
+                    color = Color.Black.copy(alpha = 0.72f),
+                    shape = RoundedCornerShape(6.dp),
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(6.dp)
+                ) {
+                    Text(
+                        text = "ANALYZED VIEW • 3PX CONTOUR",
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = CyberCyan,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                    )
+                }
+            }
+
+            if (!metricsSummary.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = metricsSummary,
+                    fontSize = 11.sp,
+                    lineHeight = 14.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Medium,
+                    color = HighContrastTextPrimary,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("debug_metrics_text")
+                )
+            }
         }
     }
 }
@@ -294,7 +411,8 @@ fun TopAccessibilityBar(
                     IconButton(
                         onClick = onToggleTorch,
                         modifier = Modifier
-                            .size(44.dp)
+                            .minimumInteractiveComponentSize()
+                            .size(48.dp)
                             .background(
                                 if (isTorchOn) SafetyYellow else HighContrastSurfaceElevated,
                                 CircleShape
@@ -316,7 +434,7 @@ fun TopAccessibilityBar(
                         ),
                         shape = RoundedCornerShape(20.dp),
                         modifier = Modifier
-                            .height(44.dp)
+                            .height(48.dp)
                             .testTag("mode_toggle_button")
                     ) {
                         Text(
@@ -331,7 +449,8 @@ fun TopAccessibilityBar(
                     IconButton(
                         onClick = onStopAudio,
                         modifier = Modifier
-                            .size(44.dp)
+                            .minimumInteractiveComponentSize()
+                            .size(48.dp)
                             .background(HighContrastSurfaceElevated, CircleShape)
                             .testTag("stop_speech_button")
                     ) {
@@ -379,6 +498,7 @@ fun CenterHazardHero(
     hasStairsUp: Boolean,
     hasDropOff: Boolean,
     hasPothole: Boolean,
+    compactMode: Boolean = false,
     onTapScan: () -> Unit
 ) {
     val cardColor = when (severity) {
@@ -395,29 +515,29 @@ fun CenterHazardHero(
 
     Card(
         colors = CardDefaults.cardColors(containerColor = cardColor),
-        shape = RoundedCornerShape(24.dp),
+        shape = RoundedCornerShape(if (compactMode) 18.dp else 24.dp),
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 12.dp)
+            .padding(vertical = if (compactMode) 2.dp else 12.dp)
             .testTag("hazard_hero_card")
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(24.dp),
+                .padding(if (compactMode) 14.dp else 24.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             if (isAnalyzing) {
                 CircularProgressIndicator(
                     color = contentColor,
                     modifier = Modifier
-                        .size(48.dp)
+                        .size(if (compactMode) 36.dp else 48.dp)
                         .testTag("scanning_spinner")
                 )
-                Spacer(modifier = Modifier.height(16.dp))
+                Spacer(modifier = Modifier.height(if (compactMode) 10.dp else 16.dp))
                 Text(
                     text = "Scanning Depth & Hazards...",
-                    fontSize = 20.sp,
+                    fontSize = if (compactMode) 17.sp else 20.sp,
                     fontWeight = FontWeight.Bold,
                     color = contentColor
                 )
@@ -429,12 +549,12 @@ fun CenterHazardHero(
                                 imageVector = Icons.Default.Warning,
                                 contentDescription = "Critical Warning",
                                 tint = contentColor,
-                                modifier = Modifier.size(36.dp)
+                                modifier = Modifier.size(if (compactMode) 26.dp else 36.dp)
                             )
-                            Spacer(modifier = Modifier.width(10.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
                             Text(
                                 text = "CRITICAL STOP",
-                                fontSize = 28.sp,
+                                fontSize = if (compactMode) 22.sp else 28.sp,
                                 fontWeight = FontWeight.Black,
                                 color = contentColor
                             )
@@ -443,7 +563,7 @@ fun CenterHazardHero(
                     HazardSeverity.CAUTION -> {
                         Text(
                             text = "CAUTION OBSTACLE",
-                            fontSize = 22.sp,
+                            fontSize = if (compactMode) 19.sp else 22.sp,
                             fontWeight = FontWeight.ExtraBold,
                             color = contentColor
                         )
@@ -451,26 +571,26 @@ fun CenterHazardHero(
                     HazardSeverity.SAFE -> {
                         Text(
                             text = "CLEAR PATH",
-                            fontSize = 20.sp,
+                            fontSize = if (compactMode) 18.sp else 20.sp,
                             fontWeight = FontWeight.Bold,
                             color = SafeGreen
                         )
                     }
                 }
 
-                Spacer(modifier = Modifier.height(12.dp))
+                Spacer(modifier = Modifier.height(if (compactMode) 6.dp else 12.dp))
 
                 Text(
                     text = alertText,
-                    fontSize = 19.sp,
-                    lineHeight = 26.sp,
+                    fontSize = if (compactMode) 16.sp else 19.sp,
+                    lineHeight = if (compactMode) 22.sp else 26.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = contentColor,
                     textAlign = TextAlign.Center
                 )
 
                 if (hasStairsDown || hasStairsUp || hasDropOff || hasPothole) {
-                    Spacer(modifier = Modifier.height(10.dp))
+                    Spacer(modifier = Modifier.height(if (compactMode) 6.dp else 10.dp))
                     Surface(
                         color = Color.Black.copy(alpha = 0.35f),
                         shape = RoundedCornerShape(8.dp)
@@ -492,7 +612,7 @@ fun CenterHazardHero(
                     }
                 }
 
-                Spacer(modifier = Modifier.height(16.dp))
+                Spacer(modifier = Modifier.height(if (compactMode) 10.dp else 16.dp))
 
                 // Big tactile button for scan trigger
                 Button(
@@ -503,7 +623,7 @@ fun CenterHazardHero(
                     shape = RoundedCornerShape(16.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(56.dp)
+                        .height(if (compactMode) 48.dp else 56.dp)
                         .testTag("scan_now_button")
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -515,7 +635,7 @@ fun CenterHazardHero(
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
                             text = "TAP SCREEN TO SCAN",
-                            fontSize = 16.sp,
+                            fontSize = if (compactMode) 15.sp else 16.sp,
                             fontWeight = FontWeight.Black,
                             color = if (severity == HazardSeverity.SAFE) Color.Black else Color.White
                         )
@@ -529,6 +649,8 @@ fun CenterHazardHero(
 @Composable
 fun BottomAssistancePanel(
     obstacles: List<DetectedObstacle>,
+    isDebugViewEnabled: Boolean,
+    onToggleDebugView: () -> Unit,
     onSimulate: (HazardSeverity, String, String?, Boolean, Boolean, Boolean, Boolean) -> Unit
 ) {
     var showSimulator by remember { mutableStateOf(false) }
@@ -576,23 +698,48 @@ fun BottomAssistancePanel(
                 Spacer(modifier = Modifier.height(10.dp))
             }
 
-            // Simulator Toggle Button
+            // Debug View & Simulator Toggle Row
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = "Double-tap screen to repeat last alert",
-                    fontSize = 11.sp,
-                    color = HighContrastTextSecondary
-                )
+                Button(
+                    onClick = onToggleDebugView,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (isDebugViewEnabled) SafeGreen.copy(alpha = 0.22f) else HighContrastSurfaceElevated
+                    ),
+                    shape = RoundedCornerShape(12.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("toggle_debug_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.BugReport,
+                        contentDescription = if (isDebugViewEnabled) "Hide debug contour view" else "Show debug contour view",
+                        tint = if (isDebugViewEnabled) SafeGreen else HighContrastTextSecondary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = if (isDebugViewEnabled) "Debug: ON" else "Debug: OFF",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (isDebugViewEnabled) SafeGreen else HighContrastTextPrimary
+                    )
+                }
+
+                Spacer(modifier = Modifier.width(8.dp))
 
                 Button(
                     onClick = { showSimulator = !showSimulator },
                     colors = ButtonDefaults.buttonColors(containerColor = HighContrastSurfaceElevated),
                     shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.testTag("toggle_simulator_button")
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("toggle_simulator_button")
                 ) {
                     Text(
                         text = if (showSimulator) "Hide Tests" else "Test Hazards",

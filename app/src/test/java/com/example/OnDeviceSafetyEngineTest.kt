@@ -314,4 +314,144 @@ class OnDeviceSafetyEngineTest {
         assertTrue("Fast rotational jerk must trigger blur guard", analyzer.isExcessiveShake(2.2f, 0.5f))
         assertTrue("Heavy linear jolt must trigger blur guard", analyzer.isExcessiveShake(0.2f, 5.5f))
     }
+
+    @Test
+    fun `debug contour visualizer draws bright green 3px silhouette contour on neutral background`() {
+        val grid = buildClearWalkingDepthGrid()
+        for (y in 68 until 168) {
+            for (x in 94 until 162) {
+                grid[y * gridSize + x] = 0.86f
+            }
+        }
+        val source = Bitmap.createBitmap(gridSize, gridSize, Bitmap.Config.ARGB_8888)
+        source.eraseColor(Color.rgb(190, 195, 200))
+
+        val result = com.example.safety.DebugContourVisualizer.renderAnnotatedSnapshot(
+            sourceBitmap = source,
+            depthGrid = grid,
+            gridSize = gridSize,
+            targets = listOf(
+                com.example.safety.ContourRegionTarget(
+                    xStart = 88,
+                    xEnd = 168,
+                    yStart = 60,
+                    yEnd = 136,
+                    groundMaxY = 186
+                )
+            )
+        )
+
+        assertEquals("Green", result.contourColorLabel)
+        assertTrue("Expected visible 3px contour pixels", result.contourPixelCount > 250)
+
+        var greenHits = 0
+        for (y in 0 until gridSize) {
+            for (x in 0 until gridSize) {
+                if (result.bitmap.getPixel(x, y) == com.example.safety.DebugContourVisualizer.CONTOUR_GREEN) {
+                    greenHits++
+                }
+            }
+        }
+        assertEquals(result.contourPixelCount, greenHits)
+    }
+
+    @Test
+    fun `debug contour visualizer switches to magenta automatically on predominantly green background`() {
+        val grid = buildClearWalkingDepthGrid()
+        for (y in 68 until 168) {
+            for (x in 94 until 162) {
+                grid[y * gridSize + x] = 0.86f
+            }
+        }
+        val source = Bitmap.createBitmap(gridSize, gridSize, Bitmap.Config.ARGB_8888)
+        source.eraseColor(Color.rgb(30, 180, 40))
+
+        val result = com.example.safety.DebugContourVisualizer.renderAnnotatedSnapshot(
+            sourceBitmap = source,
+            depthGrid = grid,
+            gridSize = gridSize,
+            targets = listOf(
+                com.example.safety.ContourRegionTarget(
+                    xStart = 88,
+                    xEnd = 168,
+                    yStart = 60,
+                    yEnd = 136,
+                    groundMaxY = 186
+                )
+            )
+        )
+
+        assertEquals("Magenta (green bg)", result.contourColorLabel)
+        assertTrue(result.contourPixelCount > 250)
+
+        var magentaHits = 0
+        var greenHits = 0
+        for (y in 0 until gridSize) {
+            for (x in 0 until gridSize) {
+                when (result.bitmap.getPixel(x, y)) {
+                    com.example.safety.DebugContourVisualizer.CONTOUR_MAGENTA -> magentaHits++
+                    com.example.safety.DebugContourVisualizer.CONTOUR_GREEN -> greenHits++
+                }
+            }
+        }
+        assertEquals(result.contourPixelCount, magentaHits)
+        assertEquals(0, greenHits)
+    }
+
+    @Test
+    fun `debug contour visualizer returns clean copy with zero contour pixels when targets empty`() {
+        val grid = buildClearWalkingDepthGrid()
+        val source = Bitmap.createBitmap(gridSize, gridSize, Bitmap.Config.ARGB_8888)
+        source.eraseColor(Color.GRAY)
+
+        val result = com.example.safety.DebugContourVisualizer.renderAnnotatedSnapshot(
+            sourceBitmap = source,
+            depthGrid = grid,
+            gridSize = gridSize,
+            targets = emptyList()
+        )
+
+        assertEquals("None (SAFE)", result.contourColorLabel)
+        assertEquals(0, result.contourPixelCount)
+        assertEquals(Color.GRAY, result.bitmap.getPixel(128, 128))
+    }
+
+    @Test
+    fun `analyzeFrameWithDebug produces annotated snapshot and diagnostic metrics end to end`() {
+        val grid = buildClearWalkingDepthGrid()
+        for (y in 70 until 170) {
+            for (x in 92 until 164) {
+                grid[y * gridSize + x] = 0.88f
+            }
+        }
+        val cropped = Bitmap.createBitmap(gridSize, gridSize, Bitmap.Config.ARGB_8888)
+        cropped.eraseColor(Color.rgb(210, 210, 215))
+
+        val stubEstimator = object : com.example.safety.DepthEstimator {
+            override fun warmUp(): Boolean = true
+            override fun estimateDepthMap(bitmap: Bitmap): DepthMapResult {
+                return DepthMapResult(
+                    depthGrid = grid,
+                    size = gridSize,
+                    rawRange = 0.85f,
+                    croppedInputBitmap = cropped
+                )
+            }
+            override fun close() = Unit
+        }
+        val engineWithStub = OnDeviceSafetyEngine(stubEstimator)
+        val input = Bitmap.createBitmap(320, 480, Bitmap.Config.ARGB_8888)
+
+        val output = engineWithStub.analyzeFrameWithDebug(
+            bitmap = input,
+            aimZone = CameraAimZone.FORWARD_PATH,
+            pitchDegrees = -2f,
+            renderDebugSnapshot = true
+        )
+
+        assertEquals(HazardSeverity.IMMINENT_DANGER, output.assessment.severity)
+        org.junit.Assert.assertNotNull(output.annotatedSnapshot)
+        assertTrue(output.debugSummary.contains("Contour: Green"))
+        assertTrue(output.debugSummary.contains("Pitch -2°"))
+    }
 }
