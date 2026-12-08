@@ -22,6 +22,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import androidx.core.graphics.scale
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
@@ -149,5 +150,5 @@ private fun scaleDown(realImage: Bitmap, maxResolution: Int): Bitmap {
     val ratio = maxResolution.toFloat() / maxDim
     val newWidth = (ratio * width).toInt()
     val newHeight = (ratio * height).toInt()
-    return Bitmap.createScaledBitmap(realImage, newWidth, newHeight, true)
+    return realImage.scale(newWidth, newHeight)
 }

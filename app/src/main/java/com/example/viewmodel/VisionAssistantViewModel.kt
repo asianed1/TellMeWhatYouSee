@@ -11,7 +11,8 @@ import com.example.model.HazardAssessment
 import com.example.model.HazardSeverity
 import com.example.model.OperatingMode
 import com.example.model.SensorTelemetry
-import com.example.safety.MiDaSDepthEstimator
+import com.example.safety.DepthAnythingV2Estimator
+import com.example.safety.EfficientDetObjectDetector
 import com.example.safety.OnDeviceSafetyEngine
 import com.example.sensor.DeviceSensorAnalyzer
 import kotlinx.coroutines.CancellationException
@@ -33,7 +34,9 @@ data class AssistantUiState(
     val lastAlertText: String = "Ready. Tap screen or press Volume Up/Down to scan.",
     val operatingMode: OperatingMode = OperatingMode.ON_DEMAND,
     val isTorchActive: Boolean = false,
+    val isAutoFlashEnabled: Boolean = true,
     val isDepthModelReady: Boolean = false,
+    val isObjectDetectorReady: Boolean = false,
     val isDebugViewEnabled: Boolean = true,
     val debugSnapshotBitmap: Bitmap? = null,
     val debugMetricsText: String? = null,
@@ -54,8 +57,9 @@ class VisionAssistantViewModel(
 
     private val feedbackController = AudioHapticFeedbackController(application)
     private val sensorAnalyzer = DeviceSensorAnalyzer(application)
-    private val depthEstimator = MiDaSDepthEstimator(application)
-    private val onDeviceSafetyEngine = OnDeviceSafetyEngine(depthEstimator)
+    private val depthEstimator = DepthAnythingV2Estimator(application)
+    private val objectDetector = EfficientDetObjectDetector(application)
+    private val onDeviceSafetyEngine = OnDeviceSafetyEngine(depthEstimator, objectDetector)
 
     private val _uiState = MutableStateFlow(AssistantUiState())
     val uiState: StateFlow<AssistantUiState> = _uiState.asStateFlow()
@@ -68,10 +72,14 @@ class VisionAssistantViewModel(
     init {
         sensorAnalyzer.startListening()
 
-        // Warm up on-device MiDaS depth model in background for fast first scan
+        // Warm up on-device Depth Anything V2 + EfficientDet-Lite2 models in background
         viewModelScope.launch(Dispatchers.Default) {
-            val ready = depthEstimator.warmUp()
-            _uiState.value = _uiState.value.copy(isDepthModelReady = ready)
+            val depthReady = depthEstimator.warmUp()
+            val detectorReady = objectDetector.warmUp()
+            _uiState.value = _uiState.value.copy(
+                isDepthModelReady = depthReady,
+                isObjectDetectorReady = detectorReady
+            )
         }
 
         // Sync sensor telemetry
@@ -90,7 +98,7 @@ class VisionAssistantViewModel(
     private suspend fun captureFrameWithFlashPulse(forcePulse: Boolean = false): CaptureOutcome {
         val provider = frameProvider ?: return CaptureOutcome.Unavailable
         val isLowLight = forcePulse || sensorAnalyzer.isLowLight()
-        val shouldPulse = isLowLight && !_uiState.value.isTorchActive
+        val shouldPulse = _uiState.value.isAutoFlashEnabled && isLowLight && !_uiState.value.isTorchActive
 
         sensorAnalyzer.beginCaptureMotionWindow()
         val capturedBitmap: Bitmap? = if (shouldPulse) {
@@ -126,9 +134,9 @@ class VisionAssistantViewModel(
             // 1. Analyze frame luminance for darkness telemetry
             val lux = sensorAnalyzer.analyzeFrameLuminance(bitmap)
 
-            // If an un-pulsed first capture was pitch black (< 18 lux), quickly re-capture with flash pulse
+            // If an un-pulsed first capture was pitch black (< 18 lux), re-capture with flash pulse if Auto-Flash is ON
             var targetBitmap = bitmap
-            if (lux < 18f && !_uiState.value.isTorchActive) {
+            if (lux < 18f && _uiState.value.isAutoFlashEnabled && !_uiState.value.isTorchActive) {
                 when (val retry = captureFrameWithFlashPulse(forcePulse = true)) {
                     is CaptureOutcome.Success -> {
                         targetBitmap = retry.bitmap
@@ -270,6 +278,16 @@ class VisionAssistantViewModel(
     }
 
     /**
+     * Toggles automatic low-light camera flash pulses (turn OFF when using an external light source).
+     */
+    fun toggleAutoFlash() {
+        val next = !_uiState.value.isAutoFlashEnabled
+        _uiState.value = _uiState.value.copy(isAutoFlashEnabled = next)
+        val msg = if (next) "Auto flash on" else "Auto flash off"
+        feedbackController.speakInformative(msg)
+    }
+
+    /**
      * Toggles the visual debug snapshot + 3px silhouette contour panel.
      */
     fun toggleDebugView() {
@@ -335,6 +353,7 @@ class VisionAssistantViewModel(
         continuousScanJob?.cancel()
         sensorAnalyzer.stopListening()
         depthEstimator.close()
+        objectDetector.close()
         feedbackController.release()
     }
 }

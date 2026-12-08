@@ -454,4 +454,144 @@ class OnDeviceSafetyEngineTest {
         assertTrue(output.debugSummary.contains("Contour: Green"))
         assertTrue(output.debugSummary.contains("Pitch -2°"))
     }
+
+    @Test
+    fun `narrow vertical dark shadow strip beside post is rejected while wide pothole recess triggers ground hazard`() {
+        val grid = buildClearWalkingDepthGrid()
+        // Narrow vertical shadow sliver (width ~12px < 18px) along x=118..130, y=140..215
+        for (y in 140 until 215) {
+            for (x in 118 until 130) {
+                grid[y * gridSize + x] = 0.14f
+            }
+        }
+        val shadowOnlyMap = DepthMapResult(depthGrid = grid, size = gridSize, rawRange = 0.85f)
+        val shadowResult = engine.analyzeDepthMap(shadowOnlyMap, null, CameraAimZone.GROUND_NEAR, pitchDegrees = -22f)
+        assertEquals("Narrow shadow sliver must not false-alarm as pothole", HazardSeverity.SAFE, shadowResult.severity)
+
+        // Now carve a real wide circular/rectangular ground hole (x=100..156, y=175..215)
+        for (y in 175 until 215) {
+            for (x in 100 until 156) {
+                grid[y * gridSize + x] = 0.14f
+            }
+        }
+        val potholeMap = DepthMapResult(depthGrid = grid, size = gridSize, rawRange = 0.85f)
+        val potholeResult = engine.analyzeDepthMap(potholeMap, null, CameraAimZone.GROUND_NEAR, pitchDegrees = -22f)
+        assertEquals(HazardSeverity.IMMINENT_DANGER, potholeResult.severity)
+        assertTrue(potholeResult.hasPotholeOrVoid)
+    }
+
+    @Test
+    fun `protruding concrete post on sloped GROUND_NEAR floor plane is detected`() {
+        val grid = buildClearWalkingDepthGrid()
+        // Protruding concrete bollard rising closer than the sloped floor in GROUND_NEAR zone (x=108..148, y=110..210)
+        for (y in 110 until 210) {
+            for (x in 108 until 148) {
+                grid[y * gridSize + x] = 0.86f
+            }
+        }
+        val depthMap = DepthMapResult(depthGrid = grid, size = gridSize, rawRange = 0.85f)
+
+        val result = engine.analyzeDepthMap(depthMap, null, CameraAimZone.GROUND_NEAR, pitchDegrees = -20f)
+
+        assertEquals(HazardSeverity.IMMINENT_DANGER, result.severity)
+        assertFalse("Protruding concrete post must not report as a pothole", result.hasPotholeOrVoid)
+    }
+
+    @Test
+    fun `object detector fuses car ahead with glare-compressed depth and clips contour cleanly`() {
+        val grid = buildClearWalkingDepthGrid()
+        // Simulated milky flash glare depth peak in upper-left corner (x=6..72, y=8..74)
+        for (y in 8 until 74) {
+            for (x in 6 until 72) {
+                grid[y * gridSize + x] = 0.90f
+            }
+        }
+        // Glare-compressed car ahead (y=74..196, x=72..184) has moderate relative depth (0.56f)
+        for (y in 74 until 196) {
+            for (x in 72 until 184) {
+                grid[y * gridSize + x] = 0.56f
+            }
+        }
+
+        val bitmap = Bitmap.createBitmap(gridSize, gridSize, Bitmap.Config.ARGB_8888)
+        bitmap.eraseColor(Color.rgb(45, 50, 58))
+        // Paint washed-out white flash haze in upper-left corner
+        for (y in 0 until 88) {
+            for (x in 0 until 88) {
+                bitmap.setPixel(x, y, Color.rgb(240, 240, 242))
+            }
+        }
+
+        val stubDepth = object : com.example.safety.DepthEstimator {
+            override fun warmUp(): Boolean = true
+            override fun estimateDepthMap(bitmap: Bitmap) = DepthMapResult(
+                depthGrid = grid,
+                size = gridSize,
+                rawRange = 0.85f,
+                croppedInputBitmap = bitmap
+            )
+            override fun close() = Unit
+        }
+        val stubDetector = object : com.example.safety.ObjectDetector {
+            override fun warmUp(): Boolean = true
+            override fun detect(bitmap: Bitmap) = listOf(
+                com.example.safety.RecognizedObject(
+                    label = "car",
+                    confidence = 0.78f,
+                    left = 72f / gridSize,
+                    top = 74f / gridSize,
+                    right = 184f / gridSize,
+                    bottom = 196f / gridSize,
+                    isHighRiskVehicleOrPerson = true
+                )
+            )
+            override fun close() = Unit
+        }
+
+        val fusedEngine = OnDeviceSafetyEngine(stubDepth, stubDetector)
+        val output = fusedEngine.analyzeFrameWithDebug(
+            bitmap = bitmap,
+            aimZone = CameraAimZone.FORWARD_PATH,
+            pitchDegrees = -2f,
+            renderDebugSnapshot = true
+        )
+
+        assertEquals(HazardSeverity.IMMINENT_DANGER, output.assessment.severity)
+        assertEquals("STOP! Car, near ahead.", output.assessment.spokenAlert)
+        assertTrue(output.debugSummary.contains("GlareGuard"))
+        assertTrue(output.debugSummary.contains("Obj:car"))
+
+        // Contour must remain bounded around the car and must not outline upper-left corner (0..40, 0..40)
+        val annotated = output.annotatedSnapshot!!
+        var topLeftCornerContourHits = 0
+        for (y in 4 until 40) {
+            for (x in 4 until 40) {
+                if (annotated.getPixel(x, y) == com.example.safety.DebugContourVisualizer.CONTOUR_GREEN) {
+                    topLeftCornerContourHits++
+                }
+            }
+        }
+        assertEquals("Upper-left glare corner must not carry object contour", 0, topLeftCornerContourHits)
+    }
+
+    @Test
+    fun `glare analyzer detects upper corner flash haze without false positives on dark scenes`() {
+        val cleanDark = Bitmap.createBitmap(256, 256, Bitmap.Config.ARGB_8888)
+        cleanDark.eraseColor(Color.rgb(25, 28, 32))
+        val cleanProfile = com.example.safety.GroundPlaneAnalyzer.analyzeUpperCornerGlare(cleanDark)
+        assertFalse(cleanProfile.anyUpperGlare)
+
+        val glareBitmap = Bitmap.createBitmap(256, 256, Bitmap.Config.ARGB_8888)
+        glareBitmap.eraseColor(Color.rgb(25, 28, 32))
+        for (y in 0 until 92) {
+            for (x in 0 until 92) {
+                glareBitmap.setPixel(x, y, Color.rgb(235, 236, 238))
+            }
+        }
+        val glareProfile = com.example.safety.GroundPlaneAnalyzer.analyzeUpperCornerGlare(glareBitmap)
+        assertTrue(glareProfile.leftCornerGlare)
+        assertFalse(glareProfile.rightCornerGlare)
+        assertTrue(glareProfile.anyUpperGlare)
+    }
 }
+

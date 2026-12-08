@@ -1,6 +1,8 @@
 package com.example.safety
 
 import android.graphics.Bitmap
+import androidx.core.graphics.get
+import androidx.core.graphics.scale
 import com.example.model.CameraAimZone
 import com.example.model.DetectedObstacle
 import com.example.model.HazardAssessment
@@ -9,17 +11,19 @@ import kotlin.math.abs
 
 /**
  * 100% Self-Contained On-Device Safety Engine.
- * Runs exclusively on local phone hardware using LiteRT monocular depth estimation (MiDaS)
- * paired with geometric floor-plane and elevation-zone analysis.
+ * Runs exclusively on local phone hardware using LiteRT monocular depth estimation (Depth Anything V2),
+ * EfficientDet-Lite2 object detection, and 3D RANSAC floor-plane + elevation-zone analysis.
  *
- * Classifies hazards into 4 actionable elevation tiers without noun guessing:
+ * Speaks recognized obstacle nouns (e.g., Car, Person, Chair) when confidently detected, or falls
+ * back to 4 actionable elevation tiers without noun guessing:
  * - Ground hazard (or high-confidence downward stairs)
  * - Knee hazard
  * - Eye-level hazard
  * - Overhead hazard
  */
 class OnDeviceSafetyEngine(
-    private val depthEstimator: DepthEstimator? = null
+    private val depthEstimator: DepthEstimator? = null,
+    private val objectDetector: ObjectDetector? = null
 ) {
 
     private enum class Lane(val label: String, val xStart: Int, val xEnd: Int) {
@@ -47,7 +51,9 @@ class OnDeviceSafetyEngine(
         val isNear: Boolean,
         val isDownwardStairs: Boolean = false,
         val score: Float,
-        val contourTarget: ContourRegionTarget? = null
+        val contourTarget: ContourRegionTarget? = null,
+        val objectLabel: String? = null,
+        val objectConfidence: Float = 0f
     )
 
     /**
@@ -68,7 +74,7 @@ class OnDeviceSafetyEngine(
 
     /**
      * Evaluates a snapshot and optionally renders a 3px adaptive silhouette contour onto the
-     * 256x256 square-cropped image analyzed by MiDaS for real-device debugging screenshots.
+     * 256x256 square-cropped image analyzed by Depth Anything V2 + EfficientDet-Lite2.
      */
     fun analyzeFrameWithDebug(
         bitmap: Bitmap,
@@ -77,31 +83,41 @@ class OnDeviceSafetyEngine(
         renderDebugSnapshot: Boolean = false
     ): DebugAnalysisOutput {
         val depthResult = depthEstimator?.estimateDepthMap(bitmap)
+        val detectedObjects = objectDetector?.detect(bitmap).orEmpty()
+
         if (depthResult != null && depthResult.depthGrid.size >= depthResult.size * depthResult.size) {
             return analyzeDepthMapInternal(
                 depthResult = depthResult,
                 bitmap = bitmap,
                 aimZone = aimZone,
                 pitchDegrees = pitchDegrees,
-                renderDebugSnapshot = renderDebugSnapshot
+                renderDebugSnapshot = renderDebugSnapshot,
+                detectedObjects = detectedObjects
             )
         }
 
-        // Fallback if native LiteRT depth estimator is not attached (e.g., unsupported hardware)
-        val fallback = analyzeFallbackWithoutDepth(bitmap, aimZone)
+        // Fallback if native LiteRT depth estimator is unavailable
+        val fallback = if (detectedObjects.isNotEmpty()) {
+            buildObjectOnlyFallback(detectedObjects)
+        } else {
+            analyzeFallbackWithoutDepth(bitmap, aimZone)
+        }
+
         val fallbackDebugBitmap = if (renderDebugSnapshot) {
             val side = minOf(bitmap.width, bitmap.height)
             val cropX = (bitmap.width - side) / 2
             val cropY = (bitmap.height - side) / 2
             val cropped = Bitmap.createBitmap(bitmap, cropX, cropY, side, side)
-            val scaled = Bitmap.createScaledBitmap(cropped, 256, 256, true)
+            val scaled = cropped.scale(256, 256)
             if (cropped !== scaled && !cropped.isRecycled) cropped.recycle()
             scaled
         } else null
+
+        val detNote = detectedObjects.firstOrNull()?.let { "Det ${it.label}(${format2(it.confidence)})" } ?: "Fallback"
         return DebugAnalysisOutput(
             assessment = fallback,
             annotatedSnapshot = fallbackDebugBitmap,
-            debugSummary = "Pitch: ${pitchDegrees.toInt()}° | Fallback heuristic (no depth map)"
+            debugSummary = "Pitch ${pitchDegrees.toInt()}° | $detNote (no depth map)"
         )
     }
 
@@ -113,14 +129,16 @@ class OnDeviceSafetyEngine(
         depthResult: DepthMapResult,
         bitmap: Bitmap? = null,
         aimZone: CameraAimZone = CameraAimZone.FORWARD_PATH,
-        pitchDegrees: Float = 0f
+        pitchDegrees: Float = 0f,
+        detectedObjects: List<RecognizedObject> = emptyList()
     ): HazardAssessment {
         return analyzeDepthMapInternal(
             depthResult = depthResult,
             bitmap = bitmap,
             aimZone = aimZone,
             pitchDegrees = pitchDegrees,
-            renderDebugSnapshot = false
+            renderDebugSnapshot = false,
+            detectedObjects = detectedObjects
         ).assessment
     }
 
@@ -129,14 +147,16 @@ class OnDeviceSafetyEngine(
         bitmap: Bitmap?,
         aimZone: CameraAimZone,
         pitchDegrees: Float,
-        renderDebugSnapshot: Boolean
+        renderDebugSnapshot: Boolean,
+        detectedObjects: List<RecognizedObject>
     ): DebugAnalysisOutput {
         val grid = depthResult.depthGrid
         val size = depthResult.size
+        val glareProfile = GroundPlaneAnalyzer.analyzeUpperCornerGlare(bitmap ?: depthResult.croppedInputBitmap)
 
         // Featureless / covered lens guard: flat uniform depth has near-zero dynamic range
-        if (depthResult.rawRange in 0.0001f..0.04f) {
-            val summary = "Pitch: ${pitchDegrees.toInt()}° | Flat depth range (${format2(depthResult.rawRange)})"
+        if (depthResult.rawRange in 0.0001f..0.04f && detectedObjects.isEmpty()) {
+            val summary = "Pitch ${pitchDegrees.toInt()}° | Flat depth (${format2(depthResult.rawRange)}) | SAFE"
             val annotated = if (renderDebugSnapshot && depthResult.croppedInputBitmap != null) {
                 DebugContourVisualizer.renderAnnotatedSnapshot(
                     sourceBitmap = depthResult.croppedInputBitmap,
@@ -160,16 +180,18 @@ class OnDeviceSafetyEngine(
             (pitchDegrees.coerceIn(-14f, 14f) * 2.5f).toInt()
         } else 0
 
-        // 1. Check Ground Plane Hazards (holes, drop-offs, downward stairs, ground protrusions)
+        // 0. Fused Object Detection + Depth (gives exact object boundaries + real noun labels)
+        val fusedObjects = fuseRecognizedObjectsWithDepth(detectedObjects, grid, size)
+        candidates.addAll(fusedObjects)
+
+        // 1. Check Ground Plane Hazards (3D RANSAC floor plane, holes, downward stairs, concrete post protrusions)
         if (aimZone != CameraAimZone.OVERHEAD_CLEARANCE) {
-            val groundHazard = detectGroundPlaneHazard(grid, size, bitmap, aimZone, pitchShiftY)
-            if (groundHazard != null) {
-                candidates.add(groundHazard)
-            }
+            val groundHazards = detectGroundPlaneHazards(grid, size, bitmap, aimZone, pitchShiftY)
+            candidates.addAll(groundHazards)
         }
 
-        // 2. Check Protruding Spatial Obstacles across Overhead, Eye-Level, and Knee tiers
-        val protruding = detectProtrudingObstacles(grid, size, aimZone, pitchShiftY)
+        // 2. Check Protruding Spatial Obstacles across Overhead, Eye-Level, and Knee tiers (with glare suppression)
+        val protruding = detectProtrudingObstacles(grid, size, aimZone, pitchShiftY, glareProfile)
         candidates.addAll(protruding)
 
         val eyeAheadMed = regionPercentile(
@@ -198,9 +220,11 @@ class OnDeviceSafetyEngine(
             CameraAimZone.FORWARD_PATH -> "Fwd"
             CameraAimZone.OVERHEAD_CLEARANCE -> "Overhd"
         }
+        val glareNote = if (glareProfile.anyUpperGlare) " | GlareGuard" else ""
+        val detNote = detectedObjects.firstOrNull()?.let { " | Obj:${it.label}(${format2(it.confidence)})" } ?: ""
 
         if (candidates.isEmpty()) {
-            val summary = "Pitch ${pitchDegrees.toInt()}° ($aimShort) | EyeMed ${format2(eyeAheadMed)} | Far ${format2(farAnchor)} | SAFE"
+            val summary = "Pitch ${pitchDegrees.toInt()}° ($aimShort) | EyeMed ${format2(eyeAheadMed)} | Far ${format2(farAnchor)}$glareNote | SAFE"
             val annotated = if (renderDebugSnapshot && depthResult.croppedInputBitmap != null) {
                 DebugContourVisualizer.renderAnnotatedSnapshot(
                     sourceBitmap = depthResult.croppedInputBitmap,
@@ -216,10 +240,10 @@ class OnDeviceSafetyEngine(
             )
         }
 
-        // Merge vertical spans within the same lane (Knee+Eye or Eye+Overhead -> Eye-Level)
-        val merged = mergeVerticalSpansByLane(candidates)
+        // Merge overlapping generic depth blobs when a recognized object covers the same lane,
+        // and merge vertical tiers within each lane.
+        val merged = mergeDetections(candidates)
 
-        // Pick highest-priority hazard for ultra-concise single-sentence delivery
         val primary = pickPrimaryHazard(merged)
         val isUrgent = primary.isDownwardStairs ||
             (primary.isNear && primary.lane == Lane.AHEAD) ||
@@ -230,13 +254,26 @@ class OnDeviceSafetyEngine(
 
         val spokenAlert = when {
             primary.isDownwardStairs -> "STOP! Possible downward stairs, $proximityWord ${primary.lane.label}."
+            primary.objectLabel != null -> {
+                val noun = primary.objectLabel.replaceFirstChar { it.uppercase() }
+                if (severity == HazardSeverity.IMMINENT_DANGER) {
+                    "STOP! $noun, $proximityWord ${primary.lane.label}."
+                } else {
+                    "$noun, $proximityWord ${primary.lane.label}."
+                }
+            }
             severity == HazardSeverity.IMMINENT_DANGER -> "STOP! Possible ${primary.tier.spokenLabel}, $proximityWord ${primary.lane.label}."
             else -> "Possible ${primary.tier.spokenLabel}, $proximityWord ${primary.lane.label}."
         }
 
         val obstacles = merged.map { det ->
+            val name = when {
+                det.isDownwardStairs -> "Possible downward stairs"
+                det.objectLabel != null -> det.objectLabel.replaceFirstChar { it.uppercase() }
+                else -> "Possible ${det.tier.spokenLabel}"
+            }
             DetectedObstacle(
-                name = if (det.isDownwardStairs) "Possible downward stairs" else "Possible ${det.tier.spokenLabel}",
+                name = name,
                 direction = if (det.lane == Lane.AHEAD) "straight ahead" else det.lane.label,
                 proximity = if (det.isNear) "near ahead" else "far ahead",
                 elevation = det.tier.elevationText,
@@ -255,7 +292,7 @@ class OnDeviceSafetyEngine(
         } else null
 
         val contourSuffix = contourResult?.let { " | Contour: ${it.contourColorLabel}" } ?: ""
-        val summary = "Pitch ${pitchDegrees.toInt()}° ($aimShort) | EyeMed ${format2(eyeAheadMed)} | Far ${format2(farAnchor)} | Score ${format2(primary.score)}$contourSuffix"
+        val summary = "Pitch ${pitchDegrees.toInt()}° ($aimShort)$detNote$glareNote | EyeMed ${format2(eyeAheadMed)} | Far ${format2(farAnchor)} | Score ${format2(primary.score)}$contourSuffix"
 
         val assessment = HazardAssessment(
             severity = severity,
@@ -263,8 +300,8 @@ class OnDeviceSafetyEngine(
             detailedSummary = spokenAlert,
             obstacles = obstacles,
             hasStairsDown = primary.isDownwardStairs,
-            hasDropOff = primary.tier == ElevationTier.GROUND && primary.isNear && !primary.isDownwardStairs,
-            hasPotholeOrVoid = primary.tier == ElevationTier.GROUND && !primary.isDownwardStairs,
+            hasDropOff = primary.tier == ElevationTier.GROUND && primary.isNear && !primary.isDownwardStairs && primary.objectLabel == null,
+            hasPotholeOrVoid = primary.tier == ElevationTier.GROUND && !primary.isDownwardStairs && primary.objectLabel == null && primary.contourTarget?.isGroundRecess == true,
             hasHeadOverhang = primary.tier == ElevationTier.OVERHEAD,
             isOfflineEngine = true,
             debugMetricsSummary = summary
@@ -277,13 +314,121 @@ class OnDeviceSafetyEngine(
         )
     }
 
-    private fun detectGroundPlaneHazard(
+    private fun fuseRecognizedObjectsWithDepth(
+        objects: List<RecognizedObject>,
+        grid: FloatArray,
+        size: Int
+    ): List<ZoneDetection> {
+        if (objects.isEmpty()) return emptyList()
+        val result = mutableListOf<ZoneDetection>()
+
+        for (obj in objects) {
+            val bx0 = (obj.left * size).toInt().coerceIn(2, size - 4)
+            val bx1 = (obj.right * size).toInt().coerceIn(bx0 + 2, size - 2)
+            val by0 = (obj.top * size).toInt().coerceIn(2, size - 4)
+            val by1 = (obj.bottom * size).toInt().coerceIn(by0 + 2, size - 2)
+
+            val boxP80 = regionPercentile(grid, size, bx0, bx1, by0, by1, 0.80f)
+            val boxW = (obj.right - obj.left)
+            val boxH = (obj.bottom - obj.top)
+            val boxArea = boxW * boxH
+
+            // Ignore distant small clutter unless high-confidence close vehicle/person
+            val isSignificantForeground = boxP80 >= 0.36f ||
+                (obj.bottom >= 0.60f && boxH >= 0.20f) ||
+                boxArea >= 0.10f
+            if (!isSignificantForeground) continue
+
+            // Near classification combines depth inside box AND geometric foreground footprint
+            // (stays accurate even when corner flash glare compresses relative MiDaS/Depth scale)
+            val isNear = boxP80 >= 0.54f ||
+                (obj.bottom >= 0.66f && boxH >= 0.24f) ||
+                (boxArea >= 0.16f && obj.confidence >= 0.45f)
+
+            // Lane assignment checks overlap with center walking corridor [88..168]
+            val aheadOverlap = (minOf(bx1, Lane.AHEAD.xEnd) - maxOf(bx0, Lane.AHEAD.xStart)).coerceAtLeast(0)
+            val centerX = (bx0 + bx1) / 2
+            val lane = when {
+                aheadOverlap >= 28 || (centerX in Lane.AHEAD.xStart until Lane.AHEAD.xEnd) -> Lane.AHEAD
+                centerX < Lane.AHEAD.xStart -> Lane.LEFT
+                else -> Lane.RIGHT
+            }
+
+            val tier = when {
+                obj.top < 0.16f && obj.bottom < 0.28f -> ElevationTier.OVERHEAD
+                obj.top < 0.54f || boxH >= 0.35f -> ElevationTier.EYE_LEVEL
+                else -> ElevationTier.KNEE
+            }
+
+            val score = maxOf(boxP80, obj.confidence) + if (lane == Lane.AHEAD) 0.18f else 0f
+            result.add(
+                ZoneDetection(
+                    tier = tier,
+                    lane = lane,
+                    isNear = isNear,
+                    score = score,
+                    contourTarget = ContourRegionTarget(
+                        xStart = bx0,
+                        xEnd = bx1,
+                        yStart = by0,
+                        yEnd = by1,
+                        groundMaxY = by1.coerceAtMost(242),
+                        clipToBounds = true
+                    ),
+                    objectLabel = obj.label,
+                    objectConfidence = obj.confidence
+                )
+            )
+        }
+        return result
+    }
+
+    private fun buildObjectOnlyFallback(objects: List<RecognizedObject>): HazardAssessment {
+        val primary = objects.maxByOrNull {
+            val w = it.right - it.left
+            val h = it.bottom - it.top
+            it.confidence + (w * h)
+        } ?: return HazardAssessment.clearSafe(isOffline = true)
+
+        val cx = (primary.left + primary.right) * 0.5f
+        val lane = when {
+            (primary.left < 0.60f && primary.right > 0.40f) || cx in 0.34f..0.66f -> Lane.AHEAD
+            cx < 0.34f -> Lane.LEFT
+            else -> Lane.RIGHT
+        }
+        val isNear = primary.bottom >= 0.66f || (primary.right - primary.left) * (primary.bottom - primary.top) >= 0.14f
+        val urgency = isNear && lane == Lane.AHEAD
+        val severity = if (urgency) HazardSeverity.IMMINENT_DANGER else HazardSeverity.CAUTION
+        val noun = primary.label.replaceFirstChar { it.uppercase() }
+        val prox = if (isNear) "near" else "far"
+        val spoken = if (urgency) "STOP! $noun, $prox ${lane.label}." else "$noun, $prox ${lane.label}."
+
+        return HazardAssessment(
+            severity = severity,
+            spokenAlert = spoken,
+            detailedSummary = spoken,
+            obstacles = listOf(
+                DetectedObstacle(
+                    name = noun,
+                    direction = if (lane == Lane.AHEAD) "straight ahead" else lane.label,
+                    proximity = if (isNear) "near ahead" else "far ahead",
+                    elevation = "Eye level",
+                    approxDistanceScore = if (isNear) 1.0 else 2.5
+                )
+            ),
+            isOfflineEngine = true
+        )
+    }
+
+    private fun detectGroundPlaneHazards(
         grid: FloatArray,
         size: Int,
         bitmap: Bitmap?,
         aimZone: CameraAimZone,
         pitchShiftY: Int = 0
-    ): ZoneDetection? {
+    ): List<ZoneDetection> {
+        val hazards = mutableListOf<ZoneDetection>()
+
         val scanTopY = if (aimZone == CameraAimZone.GROUND_NEAR) {
             96
         } else {
@@ -301,122 +446,171 @@ class OnDeviceSafetyEngine(
         val midGroundDepth = regionMean(grid, size, Lane.AHEAD.xStart, Lane.AHEAD.xEnd, 166, 200)
         val forwardDrop = nearFootDepth - midGroundDepth
 
-        val hasStepTexture = bitmap != null && detectParallelStepLines(bitmap)
+        val isDescendingStepTexture = bitmap != null && detectParallelStepLines(bitmap) && isStairsDescending(bitmap)
         if (forwardDrop > 0.32f && nearFootDepth > 0.58f) {
-            val isStairs = hasStepTexture && isStairsDescending(bitmap!!)
-            return ZoneDetection(
-                tier = ElevationTier.GROUND,
-                lane = Lane.AHEAD,
-                isNear = true,
-                isDownwardStairs = isStairs,
-                score = forwardDrop + 0.5f,
-                contourTarget = ContourRegionTarget(
-                    xStart = Lane.AHEAD.xStart,
-                    xEnd = Lane.AHEAD.xEnd,
-                    yStart = 140,
-                    yEnd = 212,
-                    isGroundRecess = true,
-                    isStairsOrCliff = true,
-                    nearFootDepth = nearFootDepth
-                )
-            )
-        }
-
-        // B. Localized Ground Hole / Pothole Cavity Check (depth recess relative to floor median baseline)
-        var recessedTotal = 0
-        var recessedNear = 0
-        var totalSamples = 0
-        var maxRecessDelta = 0f
-
-        for (y in scanTopY until scanBottomY step 3) {
-            // Estimate pavement rim depth using median across the row so narrow obstacles do not inflate baseline
-            val rowRimDepth = rowPercentile(grid, size, 24, 232, y, 0.55f)
-            if (rowRimDepth < 0.35f || rowRimDepth > nearFootDepth + 0.08f) continue
-
-            for (x in Lane.AHEAD.xStart until Lane.AHEAD.xEnd step 3) {
-                val d = grid[y * size + x]
-                val delta = rowRimDepth - d
-                totalSamples++
-                if (delta > 0.21f) {
-                    recessedTotal++
-                    if (y >= midSplitY) recessedNear++
-                    if (delta > maxRecessDelta) maxRecessDelta = delta
-                }
-            }
-        }
-
-        if (totalSamples >= 20) {
-            val recessRatio = recessedTotal.toFloat() / totalSamples
-            if (recessRatio in 0.045f..0.45f && maxRecessDelta > 0.23f) {
-                val isNear = aimZone == CameraAimZone.GROUND_NEAR || recessedNear >= (recessedTotal / 2)
-                return ZoneDetection(
+            hazards.add(
+                ZoneDetection(
                     tier = ElevationTier.GROUND,
                     lane = Lane.AHEAD,
-                    isNear = isNear,
-                    isDownwardStairs = false,
-                    score = maxRecessDelta + recessRatio,
+                    isNear = true,
+                    isDownwardStairs = isDescendingStepTexture,
+                    score = forwardDrop + 0.5f,
                     contourTarget = ContourRegionTarget(
                         xStart = Lane.AHEAD.xStart,
                         xEnd = Lane.AHEAD.xEnd,
-                        yStart = scanTopY,
-                        yEnd = scanBottomY,
+                        yStart = 140,
+                        yEnd = 212,
                         isGroundRecess = true,
-                        isStairsOrCliff = false
+                        isStairsOrCliff = true,
+                        nearFootDepth = nearFootDepth
+                    )
+                )
+            )
+            return hazards
+        }
+
+        // Fit 3D RANSAC walking floor plane (`d ≈ a*x + b*y + c`)
+        val planeFitStart = if (aimZone == CameraAimZone.GROUND_NEAR) 128 else scanTopY
+        val floorPlane = GroundPlaneAnalyzer.fitFloorPlane(grid, size, planeFitStart, scanBottomY)
+
+        // B1. Protruding obstacle rising ABOVE fitted floor plane (catches concrete posts/bollards at Ground pitch)
+        if (floorPlane.isReliable) {
+            val protrusionTop = if (aimZone == CameraAimZone.GROUND_NEAR) 72 else 150
+            val protrusions = GroundPlaneAnalyzer.findFloorProtrusionClusters(
+                grid = grid,
+                size = size,
+                plane = floorPlane,
+                xStart = Lane.LEFT.xStart,
+                xEnd = Lane.RIGHT.xEnd,
+                yStart = protrusionTop,
+                yEnd = 228,
+                midSplitY = midSplitY,
+                protrusionThreshold = 0.17f
+            )
+            for (cluster in protrusions) {
+                val lane = when {
+                    cluster.centerX in Lane.AHEAD.xStart until Lane.AHEAD.xEnd ||
+                        (cluster.minX < Lane.AHEAD.xEnd - 24 && cluster.maxX > Lane.AHEAD.xStart + 24) -> Lane.AHEAD
+                    cluster.centerX < Lane.AHEAD.xStart -> Lane.LEFT
+                    else -> Lane.RIGHT
+                }
+                val tier = when {
+                    cluster.minY < 132 && cluster.heightPx >= 48 -> ElevationTier.EYE_LEVEL
+                    cluster.minY < 176 -> ElevationTier.KNEE
+                    else -> ElevationTier.GROUND
+                }
+                hazards.add(
+                    ZoneDetection(
+                        tier = tier,
+                        lane = lane,
+                        isNear = true,
+                        score = cluster.maxResidual + 0.45f,
+                        contourTarget = ContourRegionTarget(
+                            xStart = cluster.minX,
+                            xEnd = cluster.maxX,
+                            yStart = cluster.minY,
+                            yEnd = cluster.maxY,
+                            groundMaxY = (cluster.maxY + 8).coerceAtMost(236),
+                            clipToBounds = true
+                        )
+                    )
+                )
+            }
+        }
+
+        // B2. 2D Connected-Component Ground Recess / Pothole Cavity Check (filters narrow side-shadows)
+        if (floorPlane.isReliable) {
+            val recesses = GroundPlaneAnalyzer.findGroundRecessClusters(
+                grid = grid,
+                size = size,
+                plane = floorPlane,
+                xStart = Lane.AHEAD.xStart,
+                xEnd = Lane.AHEAD.xEnd,
+                yStart = scanTopY,
+                yEnd = scanBottomY,
+                midSplitY = midSplitY,
+                recessThreshold = 0.21f
+            )
+            val primaryRecess = recesses.maxByOrNull { it.maxResidual + it.cellCount * 0.005f }
+            if (primaryRecess != null) {
+                val isNear = aimZone == CameraAimZone.GROUND_NEAR || primaryRecess.nearCellCount >= (primaryRecess.cellCount / 2)
+                hazards.add(
+                    ZoneDetection(
+                        tier = ElevationTier.GROUND,
+                        lane = Lane.AHEAD,
+                        isNear = isNear,
+                        isDownwardStairs = false,
+                        score = primaryRecess.maxResidual + (primaryRecess.cellCount / 180f),
+                        contourTarget = ContourRegionTarget(
+                            xStart = primaryRecess.minX,
+                            xEnd = primaryRecess.maxX,
+                            yStart = primaryRecess.minY,
+                            yEnd = primaryRecess.maxY,
+                            isGroundRecess = true,
+                            isStairsOrCliff = false
+                        )
                     )
                 )
             }
         }
 
         // C. High-confidence step pattern with downward drop in pixel gradient when depth drop is mild
-        if (hasStepTexture && bitmap != null && isStairsDescending(bitmap) && forwardDrop > 0.18f) {
-            return ZoneDetection(
-                tier = ElevationTier.GROUND,
-                lane = Lane.AHEAD,
-                isNear = true,
-                isDownwardStairs = true,
-                score = 0.65f,
-                contourTarget = ContourRegionTarget(
-                    xStart = Lane.AHEAD.xStart,
-                    xEnd = Lane.AHEAD.xEnd,
-                    yStart = 148,
-                    yEnd = 216,
-                    isGroundRecess = true,
-                    isStairsOrCliff = true,
-                    nearFootDepth = nearFootDepth
+        if (isDescendingStepTexture && forwardDrop > 0.18f) {
+            hazards.add(
+                ZoneDetection(
+                    tier = ElevationTier.GROUND,
+                    lane = Lane.AHEAD,
+                    isNear = true,
+                    isDownwardStairs = true,
+                    score = 0.65f,
+                    contourTarget = ContourRegionTarget(
+                        xStart = Lane.AHEAD.xStart,
+                        xEnd = Lane.AHEAD.xEnd,
+                        yStart = 148,
+                        yEnd = 216,
+                        isGroundRecess = true,
+                        isStairsOrCliff = true,
+                        nearFootDepth = nearFootDepth
+                    )
                 )
             )
         }
 
-        // D. Protruding low ground obstacle dead ahead (curb block / debris sticking above surrounding floor)
-        val aheadGroundP80 = regionPercentile(grid, size, Lane.AHEAD.xStart, Lane.AHEAD.xEnd, 188, 234, 0.80f)
-        val leftGroundMed = regionPercentile(grid, size, Lane.LEFT.xStart, Lane.LEFT.xEnd, 188, 234, 0.50f)
-        val rightGroundMed = regionPercentile(grid, size, Lane.RIGHT.xStart, Lane.RIGHT.xEnd, 188, 234, 0.50f)
-        val sideFloorBaseline = (leftGroundMed + rightGroundMed) * 0.5f
-        if (aheadGroundP80 - sideFloorBaseline > 0.22f && aheadGroundP80 > 0.72f) {
-            return ZoneDetection(
-                tier = ElevationTier.GROUND,
-                lane = Lane.AHEAD,
-                isNear = true,
-                score = aheadGroundP80 - sideFloorBaseline,
-                contourTarget = ContourRegionTarget(
-                    xStart = Lane.AHEAD.xStart,
-                    xEnd = Lane.AHEAD.xEnd,
-                    yStart = 188,
-                    yEnd = 234,
-                    isGroundRecess = false,
-                    groundMaxY = 240
+        // D. Protruding low ground obstacle dead ahead (backup when plane fit unreliable)
+        if (hazards.none { it.tier == ElevationTier.GROUND && !it.isDownwardStairs }) {
+            val aheadGroundP80 = regionPercentile(grid, size, Lane.AHEAD.xStart, Lane.AHEAD.xEnd, 188, 234, 0.80f)
+            val leftGroundMed = regionPercentile(grid, size, Lane.LEFT.xStart, Lane.LEFT.xEnd, 188, 234, 0.50f)
+            val rightGroundMed = regionPercentile(grid, size, Lane.RIGHT.xStart, Lane.RIGHT.xEnd, 188, 234, 0.50f)
+            val sideFloorBaseline = (leftGroundMed + rightGroundMed) * 0.5f
+            if (aheadGroundP80 - sideFloorBaseline > 0.22f && aheadGroundP80 > 0.72f) {
+                hazards.add(
+                    ZoneDetection(
+                        tier = ElevationTier.GROUND,
+                        lane = Lane.AHEAD,
+                        isNear = true,
+                        score = aheadGroundP80 - sideFloorBaseline,
+                        contourTarget = ContourRegionTarget(
+                            xStart = Lane.AHEAD.xStart,
+                            xEnd = Lane.AHEAD.xEnd,
+                            yStart = 188,
+                            yEnd = 234,
+                            isGroundRecess = false,
+                            groundMaxY = 240
+                        )
+                    )
                 )
-            )
+            }
         }
 
-        return null
+        return hazards
     }
 
     private fun detectProtrudingObstacles(
         grid: FloatArray,
         size: Int,
         aimZone: CameraAimZone,
-        pitchShiftY: Int = 0
+        pitchShiftY: Int = 0,
+        glareProfile: GroundPlaneAnalyzer.GlareProfile
     ): List<ZoneDetection> {
         val found = mutableListOf<ZoneDetection>()
 
@@ -449,17 +643,23 @@ class OnDeviceSafetyEngine(
                 continue
             }
 
-            // Evaluate Eye-Level metrics first so Overhead can require open clearance underneath
-            val eyeNearFrac = regionFractionAbove(grid, size, lane.xStart, lane.xEnd, eyeStart, eyeEnd, 0.66f)
-            val eyeFarFrac = regionFractionAbove(grid, size, lane.xStart, lane.xEnd, eyeStart, eyeEnd, 0.50f)
-            val eyeP80 = regionPercentile(grid, size, lane.xStart, lane.xEnd, eyeStart, eyeEnd, 0.80f)
-            val eyeMed = regionPercentile(grid, size, lane.xStart, lane.xEnd, eyeStart, eyeEnd, 0.50f)
+            // Glare guard: if upper corner has washed-out milky flash haze, avoid false depth spikes in that glare zone
+            val skipCornerGlare = (lane == Lane.LEFT && glareProfile.leftCornerGlare) ||
+                (lane == Lane.RIGHT && glareProfile.rightCornerGlare)
+
+            // Evaluate Eye-Level metrics first (shift top down slightly if corner has flash glare)
+            val laneEyeStart = if (skipCornerGlare) (eyeStart + 26).coerceAtMost(eyeEnd - 18) else eyeStart
+            val eyeNearFrac = regionFractionAbove(grid, size, lane.xStart, lane.xEnd, laneEyeStart, eyeEnd, 0.66f)
+            val eyeFarFrac = regionFractionAbove(grid, size, lane.xStart, lane.xEnd, laneEyeStart, eyeEnd, 0.50f)
+            val eyeP80 = regionPercentile(grid, size, lane.xStart, lane.xEnd, laneEyeStart, eyeEnd, 0.80f)
+            val eyeMed = regionPercentile(grid, size, lane.xStart, lane.xEnd, laneEyeStart, eyeEnd, 0.50f)
 
             // 1. Overhead band (top ~18% shifted by pitch): ONLY true overhang if open space exists below
             val ohNearFrac = regionFractionAbove(grid, size, lane.xStart, lane.xEnd, ohStart, ohEnd, 0.64f)
             val ohP80 = regionPercentile(grid, size, lane.xStart, lane.xEnd, ohStart, ohEnd, 0.80f)
-            val hasClearanceUnderneath = (ohP80 - eyeMed) > 0.18f && eyeMed < 0.52f
-            if (ohNearFrac >= 0.18f && (ohP80 - overheadBg) > 0.20f && hasClearanceUnderneath) {
+            val requiredClearanceDelta = if (glareProfile.topBandGlare) 0.24f else 0.18f
+            val hasClearanceUnderneath = (ohP80 - eyeMed) > requiredClearanceDelta && eyeMed < 0.52f
+            if (!skipCornerGlare && ohNearFrac >= 0.18f && (ohP80 - overheadBg) > 0.20f && hasClearanceUnderneath) {
                 found.add(
                     ZoneDetection(
                         ElevationTier.OVERHEAD,
@@ -472,10 +672,10 @@ class OnDeviceSafetyEngine(
             }
 
             // 2. Eye-Level band (middle-upper horizon) + Wide-Barrier / 2m Car detector for center lane
-            val eyeTarget = ContourRegionTarget(lane.xStart, lane.xEnd, eyeStart, eyeEnd, groundMaxY = 216)
+            val eyeTarget = ContourRegionTarget(lane.xStart, lane.xEnd, laneEyeStart, eyeEnd, groundMaxY = 216)
             if (eyeNearFrac >= 0.18f && eyeP80 > 0.68f) {
                 found.add(ZoneDetection(ElevationTier.EYE_LEVEL, lane, isNear = true, score = eyeP80, contourTarget = eyeTarget))
-            } else if (eyeFarFrac >= 0.22f && (eyeP80 - eyeBg) > 0.20f && eyeP80 > 0.52f) {
+            } else if (!skipCornerGlare && eyeFarFrac >= 0.22f && (eyeP80 - eyeBg) > 0.20f && eyeP80 > 0.52f) {
                 found.add(ZoneDetection(ElevationTier.EYE_LEVEL, lane, isNear = false, score = eyeP80, contourTarget = eyeTarget))
             } else if (lane == Lane.AHEAD) {
                 val eyeAheadBlockFrac = regionFractionAbove(grid, size, lane.xStart, lane.xEnd, eyeStart, eyeEnd, 0.42f)
@@ -529,26 +729,45 @@ class OnDeviceSafetyEngine(
 
     private fun format2(value: Float): String = ((value * 100).toInt() / 100.0).toString()
 
-    private fun mergeVerticalSpansByLane(detections: List<ZoneDetection>): List<ZoneDetection> {
+    private fun mergeDetections(detections: List<ZoneDetection>): List<ZoneDetection> {
         val byLane = detections.groupBy { it.lane }
         val result = mutableListOf<ZoneDetection>()
 
         for ((_, laneItems) in byLane) {
-            val hasEye = laneItems.firstOrNull { it.tier == ElevationTier.EYE_LEVEL }
-            val hasKnee = laneItems.firstOrNull { it.tier == ElevationTier.KNEE }
-            val hasOverhead = laneItems.firstOrNull { it.tier == ElevationTier.OVERHEAD }
+            val bestNamedObject = laneItems
+                .filter { it.objectLabel != null }
+                .maxByOrNull { it.score }
 
-            for (item in laneItems) {
-                if (item == hasKnee && hasEye != null) {
-                    // Skip lower knee alert when eye-level already blocks the same lane
-                    continue
-                }
-                if (item == hasOverhead && hasEye != null) {
-                    // Continuous tall obstacle blocking straight ahead is Eye-Level, not pure Overhead
-                    continue
-                }
-                result.add(item)
+            val importantGroundHazards = laneItems.filter {
+                it.isDownwardStairs || (it.tier == ElevationTier.GROUND && it.contourTarget?.isGroundRecess == true)
             }
+
+            if (bestNamedObject != null) {
+                // Keep recognized object + any higher-priority downward stairs/ground recess in same lane
+                result.add(bestNamedObject)
+                importantGroundHazards.maxByOrNull { it.score }?.let { result.add(it) }
+                continue
+            }
+
+            // Pick highest-scoring representative for each elevation tier in this lane
+            val bestEye = laneItems.filter { it.tier == ElevationTier.EYE_LEVEL }.maxByOrNull { it.score }
+            val bestKnee = laneItems.filter { it.tier == ElevationTier.KNEE }.maxByOrNull { it.score }
+            val bestOverhead = laneItems.filter { it.tier == ElevationTier.OVERHEAD }.maxByOrNull { it.score }
+            val bestGroundProtrusion = laneItems
+                .filter { it.tier == ElevationTier.GROUND && !it.isDownwardStairs && it.contourTarget?.isGroundRecess != true }
+                .maxByOrNull { it.score }
+
+            if (bestEye != null) {
+                result.add(bestEye)
+            } else {
+                bestOverhead?.let { result.add(it) }
+                if (bestKnee != null) {
+                    result.add(bestKnee)
+                } else {
+                    bestGroundProtrusion?.let { result.add(it) }
+                }
+            }
+            importantGroundHazards.maxByOrNull { it.score }?.let { result.add(it) }
         }
         return result
     }
@@ -558,8 +777,10 @@ class OnDeviceSafetyEngine(
             compareBy<ZoneDetection>(
                 { it.isDownwardStairs },
                 { it.lane == Lane.AHEAD && it.isNear },
+                { it.objectLabel != null && it.lane == Lane.AHEAD },
                 { it.isNear },
                 { it.lane == Lane.AHEAD },
+                { it.objectLabel != null },
                 { it.tier.rank },
                 { it.score }
             )
@@ -610,8 +831,8 @@ class OnDeviceSafetyEngine(
             var rowGradSum = 0.0
             var count = 0
             for (x in (width * 0.20).toInt() until (width * 0.80).toInt() step xStep) {
-                val p1 = getLuminance(bitmap.getPixel(x, y))
-                val p2 = getLuminance(bitmap.getPixel(x, y + 1))
+                val p1 = getLuminance(bitmap[x, y])
+                val p2 = getLuminance(bitmap[x, y + 1])
                 rowGradSum += abs(p1 - p2)
                 count++
             }
@@ -645,8 +866,8 @@ class OnDeviceSafetyEngine(
         var samples = 0
 
         for (x in (width * 0.35).toInt() until (width * 0.65).toInt() step 6) {
-            groundLum += getLuminance(bitmap.getPixel(x, groundY))
-            footLum += getLuminance(bitmap.getPixel(x, footY))
+            groundLum += getLuminance(bitmap[x, groundY])
+            footLum += getLuminance(bitmap[x, footY])
             samples++
         }
 
@@ -671,8 +892,8 @@ class OnDeviceSafetyEngine(
         var count = 0
 
         for (x in (width * 0.35).toInt() until (width * 0.65).toInt() step 6) {
-            midLum += getLuminance(bitmap.getPixel(x, midY))
-            lowerLum += getLuminance(bitmap.getPixel(x, lowerY))
+            midLum += getLuminance(bitmap[x, midY])
+            lowerLum += getLuminance(bitmap[x, lowerY])
             count++
         }
 
@@ -736,28 +957,6 @@ class OnDeviceSafetyEngine(
         if (samples.isEmpty()) return 0f
         samples.sort()
         val idx = (samples.size * percentile).toInt().coerceIn(0, samples.lastIndex)
-        return samples[idx]
-    }
-
-    private fun rowPercentile(
-        grid: FloatArray,
-        size: Int,
-        x0: Int,
-        x1: Int,
-        y: Int,
-        percentile: Float
-    ): Float {
-        val rowOffset = y * size
-        val samples = FloatArray(((x1 - x0) + 3) / 4)
-        var count = 0
-        var x = x0
-        while (x < x1 && count < samples.size) {
-            samples[count++] = grid[rowOffset + x]
-            x += 4
-        }
-        if (count == 0) return 0f
-        samples.sort(0, count)
-        val idx = (count * percentile).toInt().coerceIn(0, count - 1)
         return samples[idx]
     }
 

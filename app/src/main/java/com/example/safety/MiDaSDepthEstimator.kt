@@ -3,6 +3,7 @@ package com.example.safety
 import android.content.Context
 import android.graphics.Bitmap
 import android.util.Log
+import androidx.core.graphics.createBitmap
 import com.google.ai.edge.litert.Accelerator
 import com.google.ai.edge.litert.CompiledModel
 import com.google.ai.edge.litert.TensorBuffer
@@ -49,11 +50,7 @@ class MiDaSDepthEstimator(
     // Reusable buffers to minimize GC allocation per snapshot
     private val pixelBuffer = IntArray(DEPTH_INPUT_SIZE * DEPTH_INPUT_SIZE)
     private val floatInputBuffer = FloatArray(DEPTH_INPUT_SIZE * DEPTH_INPUT_SIZE * 3)
-    private val workingBitmap: Bitmap = Bitmap.createBitmap(
-        DEPTH_INPUT_SIZE,
-        DEPTH_INPUT_SIZE,
-        Bitmap.Config.ARGB_8888
-    )
+    private val workingBitmap: Bitmap = createBitmap(DEPTH_INPUT_SIZE, DEPTH_INPUT_SIZE)
     private val workingCanvas = android.graphics.Canvas(workingBitmap)
     private val cropPaint = android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG)
     private val srcRect = android.graphics.Rect()

@@ -6,6 +6,7 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import androidx.core.graphics.get
 import com.example.model.CameraAimZone
 import com.example.model.SensorTelemetry
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -178,7 +179,7 @@ class DeviceSensorAnalyzer(context: Context) : SensorEventListener {
         while (y < height) {
             var x = 0
             while (x < width) {
-                val pixel = bitmap.getPixel(x, y)
+                val pixel = bitmap[x, y]
                 val r = (pixel shr 16) and 0xFF
                 val g = (pixel shr 8) and 0xFF
                 val b = pixel and 0xFF

@@ -1,6 +1,7 @@
 package com.example.safety
 
 import android.graphics.Bitmap
+import androidx.core.graphics.scale
 import kotlin.math.abs
 
 data class ContourRegionTarget(
@@ -11,7 +12,8 @@ data class ContourRegionTarget(
     val isGroundRecess: Boolean = false,
     val isStairsOrCliff: Boolean = false,
     val groundMaxY: Int = 220,
-    val nearFootDepth: Float = 0.70f
+    val nearFootDepth: Float = 0.70f,
+    val clipToBounds: Boolean = false
 )
 
 data class AnnotatedContourResult(
@@ -38,7 +40,7 @@ object DebugContourVisualizer {
         val working = if (sourceBitmap.width == gridSize && sourceBitmap.height == gridSize) {
             sourceBitmap
         } else {
-            Bitmap.createScaledBitmap(sourceBitmap, gridSize, gridSize, true)
+            sourceBitmap.scale(gridSize, gridSize)
         }
 
         val pixelCount = gridSize * gridSize
@@ -124,9 +126,24 @@ object DebugContourVisualizer {
         samples.sort()
         val p80 = samples[(samples.size * 0.80f).toInt().coerceIn(0, samples.lastIndex)]
         val p50 = samples[(samples.size * 0.50f).toInt().coerceIn(0, samples.lastIndex)]
-        val seedThreshold = maxOf(0.38f, minOf(p80 - 0.13f, p50 + 0.02f)).coerceAtMost(0.75f)
-        val growFloor = (seedThreshold - 0.06f).coerceAtLeast(0.35f)
-        val maxYBound = target.groundMaxY.coerceIn(y1, size - 3)
+        val seedThreshold = if (target.clipToBounds) {
+            maxOf(0.20f, minOf(p80 - 0.14f, p50 - 0.04f)).coerceAtMost(0.75f)
+        } else {
+            maxOf(0.38f, minOf(p80 - 0.13f, p50 + 0.02f)).coerceAtMost(0.75f)
+        }
+        val growFloor = if (target.clipToBounds) {
+            (seedThreshold - 0.06f).coerceAtLeast(0.18f)
+        } else {
+            (seedThreshold - 0.06f).coerceAtLeast(0.35f)
+        }
+        val maxYBound = if (target.clipToBounds) {
+            (y1 + 6).coerceIn(y1, size - 3)
+        } else {
+            target.groundMaxY.coerceIn(y1, size - 3)
+        }
+        val minXBound = if (target.clipToBounds) (x0 - 6).coerceAtLeast(2) else 2
+        val maxXBound = if (target.clipToBounds) (x1 + 6).coerceAtMost(size - 3) else size - 3
+        val minYBound = if (target.clipToBounds) (y0 - 6).coerceAtLeast(2) else 2
 
         val visited = BooleanArray(size * size)
         val queue = IntArray(size * size)
@@ -145,16 +162,27 @@ object DebugContourVisualizer {
             }
         }
 
-        // Bounded flood-fill follows the full silhouette across lane edges without bleeding into floor
+        // If a detected object has uniformly compressed depth (e.g. flash glare), outline its tight box
+        if (tail < 20 && target.clipToBounds) {
+            for (y in y0 until y1) {
+                val row = y * size
+                for (x in x0 until x1) {
+                    outMask[row + x] = true
+                }
+            }
+            return
+        }
+
+        // Bounded flood-fill follows the full silhouette without bleeding into unrelated glare or floor
         while (head < tail) {
             val idx = queue[head++]
             val cx = idx % size
             val cy = idx / size
 
             val neighbors = intArrayOf(
-                if (cx > 2) idx - 1 else -1,
-                if (cx < size - 3) idx + 1 else -1,
-                if (cy > 2) idx - size else -1,
+                if (cx > minXBound) idx - 1 else -1,
+                if (cx < maxXBound) idx + 1 else -1,
+                if (cy > minYBound) idx - size else -1,
                 if (cy < maxYBound) idx + size else -1
             )
             for (nIdx in neighbors) {

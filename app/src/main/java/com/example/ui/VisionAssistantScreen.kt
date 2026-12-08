@@ -43,6 +43,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.BugReport
+import androidx.compose.material.icons.filled.FlashAuto
 import androidx.compose.material.icons.filled.FlashOff
 import androidx.compose.material.icons.filled.FlashOn
 import androidx.compose.material.icons.filled.Memory
@@ -80,6 +81,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -211,6 +213,7 @@ fun VisionAssistantScreen(
             // TOP STATUS BAR
             TopAccessibilityBar(
                 isDepthModelReady = uiState.isDepthModelReady,
+                isObjectDetectorReady = uiState.isObjectDetectorReady,
                 operatingMode = uiState.operatingMode,
                 isTorchOn = uiState.isTorchActive,
                 angleGuidance = uiState.telemetry.angleGuidanceText,
@@ -254,11 +257,13 @@ fun VisionAssistantScreen(
                 )
             }
 
-            // BOTTOM: OBSTACLES RADAR & SIMULATOR TEST PANEL
+            // BOTTOM: OBSTACLES RADAR, DEBUG & FLASH TOGGLES, AND SIMULATOR TEST PANEL
             BottomAssistancePanel(
                 obstacles = uiState.currentAssessment?.obstacles ?: emptyList(),
                 isDebugViewEnabled = uiState.isDebugViewEnabled,
+                isAutoFlashEnabled = uiState.isAutoFlashEnabled,
                 onToggleDebugView = { viewModel.toggleDebugView() },
+                onToggleAutoFlash = { viewModel.toggleAutoFlash() },
                 onSimulate = { severity, title, spoken, stairsDown, stairsUp, dropOff, pothole ->
                     viewModel.simulateHazard(
                         severity = severity,
@@ -360,6 +365,7 @@ fun DebugSnapshotCard(
 @Composable
 fun TopAccessibilityBar(
     isDepthModelReady: Boolean,
+    isObjectDetectorReady: Boolean,
     operatingMode: OperatingMode,
     isTorchOn: Boolean,
     angleGuidance: String,
@@ -368,6 +374,13 @@ fun TopAccessibilityBar(
     onToggleTorch: () -> Unit,
     onStopAudio: () -> Unit
 ) {
+    val engineReady = isDepthModelReady || isObjectDetectorReady
+    val engineLabel = when {
+        isDepthModelReady && isObjectDetectorReady -> "Depth + AI"
+        isDepthModelReady -> "Depth Core"
+        isObjectDetectorReady -> "AI Core"
+        else -> "Safety Core"
+    }
     Surface(
         color = HighContrastSurface.copy(alpha = 0.95f),
         shape = RoundedCornerShape(16.dp),
@@ -379,29 +392,32 @@ fun TopAccessibilityBar(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                // Self-Contained Depth Engine Indicator
+                // Self-Contained Depth & Object Engine Indicator
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.semantics {
-                        contentDescription = if (isDepthModelReady) {
-                            "On-device depth engine ready. Works completely offline."
-                        } else {
-                            "Local safety core initializing."
+                        contentDescription = when {
+                            isDepthModelReady && isObjectDetectorReady ->
+                                "On-device depth and object recognition engines ready. Works completely offline."
+                            isDepthModelReady ->
+                                "On-device depth engine ready. Works completely offline."
+                            else ->
+                                "Local safety core initializing."
                         }
                     }
                 ) {
                     Icon(
                         imageVector = Icons.Default.Memory,
                         contentDescription = null,
-                        tint = if (isDepthModelReady) SafeGreen else CautionAmber,
+                        tint = if (engineReady) SafeGreen else CautionAmber,
                         modifier = Modifier.size(22.dp)
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
-                        text = if (isDepthModelReady) "Depth Core" else "Safety Core",
+                        text = engineLabel,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Bold,
-                        color = if (isDepthModelReady) SafeGreen else CautionAmber
+                        color = if (engineReady) SafeGreen else CautionAmber
                     )
                 }
 
@@ -650,7 +666,9 @@ fun CenterHazardHero(
 fun BottomAssistancePanel(
     obstacles: List<DetectedObstacle>,
     isDebugViewEnabled: Boolean,
+    isAutoFlashEnabled: Boolean,
     onToggleDebugView: () -> Unit,
+    onToggleAutoFlash: () -> Unit,
     onSimulate: (HazardSeverity, String, String?, Boolean, Boolean, Boolean, Boolean) -> Unit
 ) {
     var showSimulator by remember { mutableStateOf(false) }
@@ -698,10 +716,10 @@ fun BottomAssistancePanel(
                 Spacer(modifier = Modifier.height(10.dp))
             }
 
-            // Debug View & Simulator Toggle Row
+            // Debug View, Auto-Flash (for external light accessory), & Simulator Toggle Row
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Button(
@@ -710,8 +728,9 @@ fun BottomAssistancePanel(
                         containerColor = if (isDebugViewEnabled) SafeGreen.copy(alpha = 0.22f) else HighContrastSurfaceElevated
                     ),
                     shape = RoundedCornerShape(12.dp),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
                     modifier = Modifier
+                        .weight(1f)
                         .height(48.dp)
                         .testTag("toggle_debug_button")
                 ) {
@@ -719,31 +738,68 @@ fun BottomAssistancePanel(
                         imageVector = Icons.Default.BugReport,
                         contentDescription = if (isDebugViewEnabled) "Hide debug contour view" else "Show debug contour view",
                         tint = if (isDebugViewEnabled) SafeGreen else HighContrastTextSecondary,
-                        modifier = Modifier.size(18.dp)
+                        modifier = Modifier.size(16.dp)
                     )
-                    Spacer(modifier = Modifier.width(6.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
                     Text(
                         text = if (isDebugViewEnabled) "Debug: ON" else "Debug: OFF",
-                        fontSize = 12.sp,
+                        fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                         color = if (isDebugViewEnabled) SafeGreen else HighContrastTextPrimary
                     )
                 }
 
-                Spacer(modifier = Modifier.width(8.dp))
+                Button(
+                    onClick = onToggleAutoFlash,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (isAutoFlashEnabled) SafetyYellow.copy(alpha = 0.22f) else HighContrastSurfaceElevated
+                    ),
+                    shape = RoundedCornerShape(12.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("toggle_auto_flash_button")
+                ) {
+                    Icon(
+                        imageVector = if (isAutoFlashEnabled) Icons.Default.FlashAuto else Icons.Default.FlashOff,
+                        contentDescription = if (isAutoFlashEnabled) {
+                            "Auto flash enabled. Tap to turn off for external light"
+                        } else {
+                            "Auto flash disabled for external light. Tap to re-enable"
+                        },
+                        tint = if (isAutoFlashEnabled) SafetyYellow else HighContrastTextSecondary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = if (isAutoFlashEnabled) "Flash: Auto" else "Flash: Off",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        color = if (isAutoFlashEnabled) SafetyYellow else HighContrastTextPrimary
+                    )
+                }
 
                 Button(
                     onClick = { showSimulator = !showSimulator },
                     colors = ButtonDefaults.buttonColors(containerColor = HighContrastSurfaceElevated),
                     shape = RoundedCornerShape(12.dp),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
                     modifier = Modifier
+                        .weight(0.85f)
                         .height(48.dp)
                         .testTag("toggle_simulator_button")
                 ) {
                     Text(
-                        text = if (showSimulator) "Hide Tests" else "Test Hazards",
-                        fontSize = 12.sp,
+                        text = if (showSimulator) "Hide" else "Tests",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                         color = CyberCyan
                     )
                 }
