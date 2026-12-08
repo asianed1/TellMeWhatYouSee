@@ -11,9 +11,9 @@ import com.example.model.HazardAssessment
 import com.example.model.HazardSeverity
 import com.example.model.OperatingMode
 import com.example.model.SensorTelemetry
-import com.example.safety.DepthAnythingV2Estimator
 import com.example.safety.EfficientDetObjectDetector
 import com.example.safety.OnDeviceSafetyEngine
+import com.example.safety.ResilientDepthEstimator
 import com.example.sensor.DeviceSensorAnalyzer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -57,7 +57,7 @@ class VisionAssistantViewModel(
 
     private val feedbackController = AudioHapticFeedbackController(application)
     private val sensorAnalyzer = DeviceSensorAnalyzer(application)
-    private val depthEstimator = DepthAnythingV2Estimator(application)
+    private val depthEstimator = ResilientDepthEstimator(application)
     private val objectDetector = EfficientDetObjectDetector(application)
     private val onDeviceSafetyEngine = OnDeviceSafetyEngine(depthEstimator, objectDetector)
 
@@ -174,6 +174,7 @@ class VisionAssistantViewModel(
 
                 _uiState.value = _uiState.value.copy(
                     isAnalyzing = false,
+                    isDepthModelReady = !debugOutput.debugSummary.contains("uninitialized") && !debugOutput.debugSummary.contains("Fallback"),
                     currentAssessment = assessment,
                     lastAlertText = alertDisplay,
                     debugSnapshotBitmap = debugOutput.annotatedSnapshot,

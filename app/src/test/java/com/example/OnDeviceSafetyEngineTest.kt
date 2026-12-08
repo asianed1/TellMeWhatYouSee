@@ -593,5 +593,101 @@ class OnDeviceSafetyEngineTest {
         assertFalse(glareProfile.rightCornerGlare)
         assertTrue(glareProfile.anyUpperGlare)
     }
+
+    @Test
+    fun `low-magnitude rawRange indoor depth map is not discarded as flat and still detects obstacle`() {
+        val grid = buildClearWalkingDepthGrid()
+        for (y in 68 until 168) {
+            for (x in 92 until 164) {
+                grid[y * gridSize + x] = 0.86f
+            }
+        }
+        // DepthAnythingV2 relative disparity can have small rawRange (e.g. 0.015f) in indoor scenes
+        val depthMap = DepthMapResult(depthGrid = grid, size = gridSize, rawRange = 0.015f, modelName = "DAv2")
+
+        val result = engine.analyzeDepthMap(depthMap, null, CameraAimZone.FORWARD_PATH, pitchDegrees = 0f)
+
+        assertEquals(HazardSeverity.IMMINENT_DANGER, result.severity)
+        assertEquals("STOP! Possible eye-level hazard, near ahead.", result.spokenAlert)
+    }
+
+    @Test
+    fun `closed door or frontal wall filling center frame triggers obstacle warning instead of clear path`() {
+        val grid = buildClearWalkingDepthGrid()
+        // Solid door/wall spanning y=16..184 across center/whole width at moderate distance (0.44f..0.48f),
+        // with near floor (y=195..255) rising cleanly to 0.90f
+        for (y in 16 until 184) {
+            for (x in 12 until 244) {
+                grid[y * gridSize + x] = 0.46f
+            }
+        }
+        val depthMap = DepthMapResult(depthGrid = grid, size = gridSize, rawRange = 0.25f, modelName = "DAv2")
+
+        val result = engine.analyzeDepthMap(depthMap, null, CameraAimZone.FORWARD_PATH, pitchDegrees = 0f)
+
+        assertEquals(HazardSeverity.IMMINENT_DANGER, result.severity)
+        assertEquals("STOP! Possible eye-level hazard, near ahead.", result.spokenAlert)
+    }
+
+    @Test
+    fun `wide multi-lane sofa ahead triggers knee barrier detection even without object labels`() {
+        val grid = buildClearWalkingDepthGrid()
+        // Distant room wall above y=120; wide sofa spanning ALL 3 lanes from y=126..190
+        for (y in 126 until 190) {
+            for (x in 12 until 244) {
+                grid[y * gridSize + x] = 0.64f
+            }
+        }
+        val depthMap = DepthMapResult(depthGrid = grid, size = gridSize, rawRange = 0.42f, modelName = "DAv2")
+
+        val result = engine.analyzeDepthMap(depthMap, null, CameraAimZone.FORWARD_PATH, pitchDegrees = 0f)
+
+        assertEquals(HazardSeverity.IMMINENT_DANGER, result.severity)
+        assertTrue(result.obstacles.isNotEmpty())
+    }
+
+    @Test
+    fun `ascending stairs with parallel indoor step edges triggers ascending stairs caution`() {
+        val grid = buildClearWalkingDepthGrid()
+        val depthMap = DepthMapResult(depthGrid = grid, size = gridSize, rawRange = 0.55f, modelName = "DAv2")
+
+        // Subtle indoor bright/mid wooden steps rising smoothly upward across y=100..210
+        val bitmap = Bitmap.createBitmap(240, 240, Bitmap.Config.ARGB_8888)
+        bitmap.eraseColor(Color.rgb(175, 170, 162))
+        for (y in 110 until 212 step 16) {
+            for (x in 30 until 210) {
+                for (t in 0..3) {
+                    if (y + t < 240) bitmap.setPixel(x, y + t, Color.rgb(115, 110, 102))
+                }
+            }
+        }
+
+        val result = engine.analyzeDepthMap(depthMap, bitmap, CameraAimZone.FORWARD_PATH, pitchDegrees = 0f)
+
+        assertEquals(HazardSeverity.CAUTION, result.severity)
+        assertTrue(result.hasStairsUp)
+        assertEquals("Possible stairs going up, near ahead.", result.spokenAlert)
+    }
+
+    @Test
+    fun `depth engine failure warns user with caution and error telemetry instead of clear path`() {
+        val brokenEstimator = object : com.example.safety.DepthEstimator {
+            override fun warmUp(): Boolean = false
+            override fun estimateDepthMap(bitmap: Bitmap): DepthMapResult? = null
+            override fun diagnosticStatus(): String = "DAv2 Err:test failure"
+            override fun close() = Unit
+        }
+        val safeEngine = OnDeviceSafetyEngine(brokenEstimator)
+        val input = Bitmap.createBitmap(256, 256, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.rgb(120, 120, 120))
+        }
+
+        val output = safeEngine.analyzeFrameWithDebug(input, CameraAimZone.FORWARD_PATH, pitchDegrees = 0f)
+
+        assertEquals(HazardSeverity.CAUTION, output.assessment.severity)
+        assertEquals("Depth sensor unavailable. Use caution.", output.assessment.spokenAlert)
+        assertTrue(output.debugSummary.contains("DAv2 Err:test failure"))
+    }
 }
+
 

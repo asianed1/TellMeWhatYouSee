@@ -11,6 +11,10 @@ import com.google.ai.edge.litert.Accelerator
 import com.google.ai.edge.litert.CompiledModel
 import com.google.ai.edge.litert.TensorBuffer
 import java.io.Closeable
+import java.util.concurrent.Callable
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.min
@@ -22,6 +26,7 @@ private const val LABELS_ASSET_NAME = "coco_labels.txt"
 private const val INPUT_SIZE = 448
 private const val NUM_ANCHORS = 37629
 private const val NUM_CLASSES = 90
+private const val SERVING_SIGNATURE = "serving_default"
 
 /**
  * A physical object recognized in normalized [0..1] square-crop coordinates.
@@ -39,12 +44,13 @@ data class RecognizedObject(
 interface ObjectDetector : Closeable {
     fun warmUp(): Boolean
     fun detect(bitmap: Bitmap): List<RecognizedObject>
+    fun diagnosticStatus(): String = "Ready"
 }
 
 /**
- * 100% On-Device Object Detector backed by MediaPipe EfficientDet-Lite2 (INT8) on LiteRT.
- * Decodes all 37,629 FPN anchors cleanly on-device without external MediaPipe native .so libs,
- * filtering to mobility-relevant obstacle classes and applying Non-Maximum Suppression.
+ * 100% On-Device Object Detector backed by MediaPipe EfficientDet-Lite2 (INT8/UINT8) on LiteRT.
+ * Confines all CompiledModel calls to a single dedicated background thread and tunes focal-loss
+ * thresholds so real-world indoor furniture (couch, chair, table) and hazards trigger reliably.
  */
 class EfficientDetObjectDetector(
     private val context: Context
@@ -52,12 +58,21 @@ class EfficientDetObjectDetector(
 
     private data class Anchor(val xc: Float, val yc: Float, val w: Float, val h: Float)
 
-    private val lock = Any()
+    private val modelExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "EfficientDet-LiteRT").apply { isDaemon = true }
+    }
+
+    @Volatile
+    private var isClosed = false
     private var compiledModel: CompiledModel? = null
     private var inputBuffers: List<TensorBuffer> = emptyList()
     private var outputBuffers: List<TensorBuffer> = emptyList()
-    private var initializationFailed: Boolean = false
+    private var useExplicitSignature: Boolean = false
     private var labels: List<String> = emptyList()
+    private var lastError: String? = null
+    private var lastTopLabel: String? = null
+    private var lastTopScore: Float = 0f
+    private var lastCount: Int = -1
 
     private val pixelCount = INPUT_SIZE * INPUT_SIZE
     private val pixels = IntArray(pixelCount)
@@ -71,127 +86,185 @@ class EfficientDetObjectDetector(
     private val anchors: List<Anchor> by lazy { generateEfficientDetLite2Anchors() }
 
     override fun warmUp(): Boolean {
-        synchronized(lock) {
-            return ensureInitialized()
+        return runOnModelThread(defaultValue = false) {
+            ensureInitialized()
+        }
+    }
+
+    override fun diagnosticStatus(): String {
+        val err = lastError
+        return when {
+            err != null -> "DetErr:$err"
+            compiledModel == null -> "Det idle"
+            lastCount > 0 -> "Det:$lastCount"
+            lastTopLabel != null -> "Det:0(${lastTopLabel}:${format2(lastTopScore)})"
+            lastCount == 0 -> "Det:0"
+            else -> "Det ready"
+        }
+    }
+
+    private fun <T> runOnModelThread(defaultValue: T, block: () -> T): T {
+        if (isClosed) return defaultValue
+        return try {
+            modelExecutor.submit(Callable { block() }).get()
+        } catch (t: Throwable) {
+            lastError = summarizeError(t)
+            Log.e(TAG, "Executor failure on EfficientDet thread", t)
+            defaultValue
         }
     }
 
     private fun ensureInitialized(): Boolean {
+        if (isClosed) return false
         if (compiledModel != null) return true
-        if (initializationFailed) return false
 
         return try {
             labels = context.assets.open(LABELS_ASSET_NAME).bufferedReader().use { it.readLines() }
             val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
-            val options = CompiledModel.Options(Accelerator.CPU).apply {
-                cpuOptions = CompiledModel.CpuOptions(numThreads = threads)
+            val model = try {
+                val options = CompiledModel.Options(Accelerator.CPU).apply {
+                    cpuOptions = CompiledModel.CpuOptions(numThreads = threads)
+                }
+                CompiledModel.create(context.assets, MODEL_ASSET_NAME, options)
+            } catch (optErr: Throwable) {
+                Log.w(TAG, "EfficientDet CPU options create failed, retrying default CPU options", optErr)
+                CompiledModel.create(context.assets, MODEL_ASSET_NAME)
             }
-            val model = CompiledModel.create(context.assets, MODEL_ASSET_NAME, options)
+
+            try {
+                inputBuffers = model.createInputBuffers(SERVING_SIGNATURE)
+                outputBuffers = model.createOutputBuffers(SERVING_SIGNATURE)
+                useExplicitSignature = true
+            } catch (sigErr: Throwable) {
+                Log.w(TAG, "EfficientDet signature '$SERVING_SIGNATURE' failed, using default index 0", sigErr)
+                inputBuffers = model.createInputBuffers()
+                outputBuffers = model.createOutputBuffers()
+                useExplicitSignature = false
+            }
+
             compiledModel = model
-            inputBuffers = model.createInputBuffers()
-            outputBuffers = model.createOutputBuffers()
-            // Touch anchors once during warmup so first scan has zero setup lag
             anchors.size
-            Log.i(TAG, "EfficientDet-Lite2 INT8 initialized on CPU ($threads threads)")
+            lastError = null
+            Log.i(TAG, "EfficientDet-Lite2 initialized on CPU ($threads threads, sig=$useExplicitSignature)")
             true
         } catch (t: Throwable) {
+            lastError = summarizeError(t)
             Log.e(TAG, "Failed to initialize EfficientDet-Lite2 LiteRT model", t)
-            initializationFailed = true
             false
         }
     }
 
     override fun detect(bitmap: Bitmap): List<RecognizedObject> {
-        synchronized(lock) {
-            if (!ensureInitialized()) return emptyList()
-            val model = compiledModel ?: return emptyList()
-            if (inputBuffers.isEmpty() || outputBuffers.size < 2) return emptyList()
+        return runOnModelThread(defaultValue = emptyList()) {
+            detectInternal(bitmap)
+        }
+    }
 
-            val side = minOf(bitmap.width, bitmap.height)
-            val cropX = (bitmap.width - side) / 2
-            val cropY = (bitmap.height - side) / 2
-            srcRect.set(cropX, cropY, cropX + side, cropY + side)
-            workingCanvas.drawBitmap(bitmap, srcRect, dstRect, paint)
+    private fun detectInternal(bitmap: Bitmap): List<RecognizedObject> {
+        if (!ensureInitialized()) return emptyList()
+        val model = compiledModel ?: return emptyList()
+        if (inputBuffers.isEmpty() || outputBuffers.size < 2) {
+            lastError = "Missing buffers"
+            return emptyList()
+        }
 
-            return try {
-                workingBitmap.getPixels(pixels, 0, INPUT_SIZE, 0, 0, INPUT_SIZE, INPUT_SIZE)
-                var outIdx = 0
-                for (i in 0 until pixelCount) {
-                    val px = pixels[i]
-                    byteInput[outIdx++] = ((px shr 16) and 0xFF).toByte()
-                    byteInput[outIdx++] = ((px shr 8) and 0xFF).toByte()
-                    byteInput[outIdx++] = (px and 0xFF).toByte()
-                }
+        val side = minOf(bitmap.width, bitmap.height)
+        val cropX = (bitmap.width - side) / 2
+        val cropY = (bitmap.height - side) / 2
+        srcRect.set(cropX, cropY, cropX + side, cropY + side)
+        workingCanvas.drawBitmap(bitmap, srcRect, dstRect, paint)
 
-                inputBuffers[0].writeInt8(byteInput)
-                model.run(inputBuffers, outputBuffers)
-
-                val out0 = outputBuffers[0].readFloat()
-                val out1 = outputBuffers[1].readFloat()
-
-                // Identify scores vs locations strictly by tensor length so ordering never breaks
-                val scores: FloatArray
-                val boxes: FloatArray
-                if (out0.size == NUM_ANCHORS * NUM_CLASSES && out1.size == NUM_ANCHORS * 4) {
-                    scores = out0
-                    boxes = out1
-                } else if (out1.size == NUM_ANCHORS * NUM_CLASSES && out0.size == NUM_ANCHORS * 4) {
-                    scores = out1
-                    boxes = out0
-                } else {
-                    Log.w(TAG, "Unexpected output tensor sizes: ${out0.size}, ${out1.size}")
-                    return emptyList()
-                }
-
-                decodeAndFilter(scores, boxes)
-            } catch (t: Throwable) {
-                Log.e(TAG, "EfficientDet-Lite2 inference failed", t)
-                emptyList()
+        return try {
+            workingBitmap.getPixels(pixels, 0, INPUT_SIZE, 0, 0, INPUT_SIZE, INPUT_SIZE)
+            var outIdx = 0
+            for (i in 0 until pixelCount) {
+                val px = pixels[i]
+                byteInput[outIdx++] = ((px shr 16) and 0xFF).toByte()
+                byteInput[outIdx++] = ((px shr 8) and 0xFF).toByte()
+                byteInput[outIdx++] = (px and 0xFF).toByte()
             }
+
+            inputBuffers[0].writeInt8(byteInput)
+            if (useExplicitSignature) {
+                model.run(inputBuffers, outputBuffers, SERVING_SIGNATURE)
+            } else {
+                model.run(inputBuffers, outputBuffers)
+            }
+
+            val out0 = outputBuffers[0].readFloat()
+            val out1 = outputBuffers[1].readFloat()
+
+            // Identify scores vs locations strictly by tensor length so ordering never breaks
+            val scores: FloatArray
+            val boxes: FloatArray
+            if (out0.size == NUM_ANCHORS * NUM_CLASSES && out1.size == NUM_ANCHORS * 4) {
+                scores = out0
+                boxes = out1
+            } else if (out1.size == NUM_ANCHORS * NUM_CLASSES && out0.size == NUM_ANCHORS * 4) {
+                scores = out1
+                boxes = out0
+            } else {
+                lastError = "Shape ${out0.size}/${out1.size}"
+                Log.w(TAG, "Unexpected output tensor sizes: ${out0.size}, ${out1.size}")
+                return emptyList()
+            }
+
+            lastError = null
+            decodeAndFilter(scores, boxes)
+        } catch (t: Throwable) {
+            lastError = summarizeError(t)
+            Log.e(TAG, "EfficientDet-Lite2 inference failed", t)
+            emptyList()
         }
     }
 
     private fun decodeAndFilter(scores: FloatArray, rawBoxes: FloatArray): List<RecognizedObject> {
         val candidates = ArrayList<RecognizedObject>(16)
+        var maxMobScore = 0f
+        var maxMobLabel: String? = null
 
         for (i in 0 until NUM_ANCHORS) {
             val scoreBase = i * NUM_CLASSES
             var bestClass = -1
-            var bestScore = MIN_SCORE_THRESHOLD
+            var bestScore = MIN_LOGISTIC_PREFILTER
 
             for (c in 0 until NUM_CLASSES) {
                 val s = scores[scoreBase + c]
-                if (s > bestScore) {
-                    val rawLabel = labels.getOrNull(c) ?: continue
-                    if (rawLabel == "???" || rawLabel !in MOBILITY_OBSTACLE_CLASSES) continue
-                    bestScore = s
-                    bestClass = c
+                if (!s.isFinite() || s <= bestScore) continue
+                val rawLabel = labels.getOrNull(c) ?: continue
+                if (rawLabel == "???" || rawLabel !in MOBILITY_OBSTACLE_CLASSES) continue
+                bestScore = s
+                bestClass = c
+                if (s > maxMobScore) {
+                    maxMobScore = s
+                    maxMobLabel = formatSpokenLabel(rawLabel)
                 }
             }
             if (bestClass < 0) continue
 
             val label = labels[bestClass]
-            val requiredThreshold = if (label in HIGH_PRIORITY_CLASSES) 0.36f else 0.44f
+            val requiredThreshold = if (label in HIGH_PRIORITY_CLASSES) 0.26f else 0.34f
             if (bestScore < requiredThreshold) continue
 
             val boxBase = i * 4
             val anchor = anchors[i]
             val dy = rawBoxes[boxBase]
             val dx = rawBoxes[boxBase + 1]
-            val dh = rawBoxes[boxBase + 2].coerceIn(-6f, 6f)
-            val dw = rawBoxes[boxBase + 3].coerceIn(-6f, 6f)
+            val dh = rawBoxes[boxBase + 2]
+            val dw = rawBoxes[boxBase + 3]
+            if (!dy.isFinite() || !dx.isFinite() || !dh.isFinite() || !dw.isFinite()) continue
 
             val yCenter = dy * anchor.h + anchor.yc
             val xCenter = dx * anchor.w + anchor.xc
-            val h = exp(dh.toDouble()).toFloat() * anchor.h
-            val w = exp(dw.toDouble()).toFloat() * anchor.w
+            val h = exp(dh.coerceIn(-6f, 6f).toDouble()).toFloat() * anchor.h
+            val w = exp(dw.coerceIn(-6f, 6f).toDouble()).toFloat() * anchor.w
 
             val left = (xCenter - w * 0.5f).coerceIn(0f, 1f)
             val top = (yCenter - h * 0.5f).coerceIn(0f, 1f)
             val right = (xCenter + w * 0.5f).coerceIn(0f, 1f)
             val bottom = (yCenter + h * 0.5f).coerceIn(0f, 1f)
 
-            if ((right - left) < 0.04f || (bottom - top) < 0.04f) continue
+            if ((right - left) < 0.05f || (bottom - top) < 0.05f) continue
 
             candidates.add(
                 RecognizedObject(
@@ -206,7 +279,11 @@ class EfficientDetObjectDetector(
             )
         }
 
-        return nonMaxSuppression(candidates, iouThreshold = 0.45f, maxResults = 6)
+        val results = nonMaxSuppression(candidates, iouThreshold = 0.45f, maxResults = 6)
+        lastTopLabel = maxMobLabel
+        lastTopScore = maxMobScore
+        lastCount = results.size
+        return results
     }
 
     private fun nonMaxSuppression(
@@ -257,12 +334,13 @@ class EfficientDetObjectDetector(
         "traffic light" -> "pole"
         "potted plant" -> "potted plant"
         "dining table" -> "table"
+        "couch" -> "sofa"
         else -> raw
     }
 
     private fun generateEfficientDetLite2Anchors(): List<Anchor> {
         val list = ArrayList<Anchor>(NUM_ANCHORS)
-        val scales = floatArrayOf(1.0f, 1.259921f, 1.587401f) // 2^0, 2^(1/3), 2^(2/3)
+        val scales = floatArrayOf(1.0f, 1.259921f, 1.587401f)
         val ratios = floatArrayOf(1.0f, 2.0f, 0.5f)
         val grids = intArrayOf(56, 28, 14, 7, 4)
 
@@ -289,27 +367,43 @@ class EfficientDetObjectDetector(
     }
 
     override fun close() {
-        synchronized(lock) {
-            try {
-                inputBuffers.forEach { it.close() }
-                outputBuffers.forEach { it.close() }
-                compiledModel?.close()
-            } catch (t: Throwable) {
-                Log.w(TAG, "Error releasing EfficientDet-Lite2 resources", t)
-            } finally {
-                inputBuffers = emptyList()
-                outputBuffers = emptyList()
-                compiledModel = null
-            }
+        if (isClosed) return
+        isClosed = true
+        try {
+            modelExecutor.submit {
+                try {
+                    inputBuffers.forEach { it.close() }
+                    outputBuffers.forEach { it.close() }
+                    compiledModel?.close()
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Error releasing EfficientDet-Lite2 resources", t)
+                } finally {
+                    inputBuffers = emptyList()
+                    outputBuffers = emptyList()
+                    compiledModel = null
+                }
+            }.get(1500, TimeUnit.MILLISECONDS)
+        } catch (t: Throwable) {
+            Log.w(TAG, "EfficientDet executor close timeout", t)
+        } finally {
+            modelExecutor.shutdown()
         }
     }
 
+    private fun summarizeError(t: Throwable): String {
+        val msg = (t.cause?.message ?: t.message ?: t.javaClass.simpleName).trim()
+        return msg.take(36)
+    }
+
+    private fun format2(value: Float): String = ((value * 100).toInt() / 100.0).toString()
+
     private companion object {
-        const val MIN_SCORE_THRESHOLD = 0.36f
+        const val MIN_LOGISTIC_PREFILTER = 0.18f
 
         val HIGH_PRIORITY_CLASSES = setOf(
             "person", "bicycle", "car", "motorcycle", "bus", "truck",
-            "fire hydrant", "stop sign", "parking meter", "bench", "dog"
+            "fire hydrant", "stop sign", "parking meter", "bench", "dog",
+            "chair", "couch", "bed", "dining table", "toilet", "refrigerator"
         )
 
         val MOBILITY_OBSTACLE_CLASSES = setOf(
