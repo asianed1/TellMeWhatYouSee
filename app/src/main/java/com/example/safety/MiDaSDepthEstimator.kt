@@ -4,7 +4,6 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.util.Log
 import androidx.core.graphics.createBitmap
-import com.google.ai.edge.litert.Accelerator
 import com.google.ai.edge.litert.CompiledModel
 import com.google.ai.edge.litert.TensorBuffer
 import java.io.Closeable
@@ -103,15 +102,7 @@ class MiDaSDepthEstimator(
 
         return try {
             val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
-            val model = try {
-                val options = CompiledModel.Options(Accelerator.CPU).apply {
-                    cpuOptions = CompiledModel.CpuOptions(numThreads = threads)
-                }
-                CompiledModel.create(context.assets, MODEL_ASSET_NAME, options)
-            } catch (optErr: Throwable) {
-                Log.w(TAG, "MiDaS CPU options create failed, retrying default CPU options", optErr)
-                CompiledModel.create(context.assets, MODEL_ASSET_NAME)
-            }
+            val model = LiteRtModelLoader.loadModel(context, MODEL_ASSET_NAME, threads)
 
             try {
                 inputBuffers = model.createInputBuffers(SERVING_SIGNATURE)

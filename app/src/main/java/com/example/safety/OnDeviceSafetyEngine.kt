@@ -525,7 +525,7 @@ class OnDeviceSafetyEngine(
                     else -> Lane.RIGHT
                 }
                 val tier = when {
-                    cluster.minY < 132 && cluster.heightPx >= 48 -> ElevationTier.EYE_LEVEL
+                    cluster.minY < 132 && cluster.heightPx >= 48 && aimZone != CameraAimZone.GROUND_NEAR -> ElevationTier.EYE_LEVEL
                     cluster.minY < 176 -> ElevationTier.KNEE
                     else -> ElevationTier.GROUND
                 }
@@ -584,8 +584,9 @@ class OnDeviceSafetyEngine(
             }
         }
 
-        // C1. Descending Stairs with rhythmic horizontal step edges and mid/near depth drop
-        if (isDescendingStepTexture && (forwardDrop > 0.12f || (upperSpanDrop > 0.16f && nearFootDepth > 0.44f))) {
+        // C1 / C2. Descending & Ascending Stairs using multi-row step ridges + depth span
+        val spanToUpper = nearFootDepth - regionMean(grid, size, Lane.AHEAD.xStart, Lane.AHEAD.xEnd, 88, 128)
+        if (hasStepLines && isDescendingLum && (forwardDrop > 0.12f || (upperSpanDrop > 0.16f && nearFootDepth > 0.44f))) {
             hazards.add(
                 ZoneDetection(
                     tier = ElevationTier.GROUND,
@@ -604,7 +605,9 @@ class OnDeviceSafetyEngine(
                     )
                 )
             )
-        } else if (hasStepLines && !isDescendingLum && upperSpanDrop > 0.10f) {
+        } else if (hasStepLines && ((!isDescendingLum && (upperSpanDrop > 0.10f || spanToUpper > 0.14f)) ||
+                (forwardDrop <= 0.12f && upperSpanDrop > 0.12f && spanToUpper > 0.18f))
+        ) {
             // C2. Ascending Stairs (sloped plane fits steps tightly, so parallel horizontal step ridges identify stairs)
             hazards.add(
                 ZoneDetection(
@@ -612,11 +615,11 @@ class OnDeviceSafetyEngine(
                     lane = Lane.AHEAD,
                     isNear = true,
                     isUpwardStairs = true,
-                    score = 0.60f,
+                    score = 0.72f,
                     contourTarget = ContourRegionTarget(
                         xStart = Lane.AHEAD.xStart,
                         xEnd = Lane.AHEAD.xEnd,
-                        yStart = 128,
+                        yStart = 104,
                         yEnd = 216,
                         groundMaxY = 224
                     )
@@ -715,14 +718,15 @@ class OnDeviceSafetyEngine(
                 )
             }
 
-            // 2. Eye-Level band (protruding obstacle, wide barrier, OR closed door / full-frame wall)
+            // 2. Eye-Level / Mid-band (in GROUND_NEAR tilt, mid-frame obstacles sit at knee/path height, not eye level)
+            val midBandTier = if (aimZone == CameraAimZone.GROUND_NEAR) ElevationTier.KNEE else ElevationTier.EYE_LEVEL
             val eyeTarget = ContourRegionTarget(lane.xStart, lane.xEnd, laneEyeStart, eyeEnd, groundMaxY = 216)
             var addedEyeAhead = false
             if (eyeNearFrac >= 0.18f && eyeP80 > 0.68f) {
-                found.add(ZoneDetection(ElevationTier.EYE_LEVEL, lane, isNear = true, score = eyeP80, contourTarget = eyeTarget))
+                found.add(ZoneDetection(midBandTier, lane, isNear = true, score = eyeP80, contourTarget = eyeTarget))
                 if (lane == Lane.AHEAD) addedEyeAhead = true
             } else if (!skipCornerGlare && eyeFarFrac >= 0.22f && (eyeP80 - eyeBg) > 0.20f && eyeP80 > 0.52f) {
-                found.add(ZoneDetection(ElevationTier.EYE_LEVEL, lane, isNear = false, score = eyeP80, contourTarget = eyeTarget))
+                found.add(ZoneDetection(midBandTier, lane, isNear = false, score = eyeP80, contourTarget = eyeTarget))
                 if (lane == Lane.AHEAD) addedEyeAhead = true
             } else if (lane == Lane.AHEAD) {
                 val eyeAheadBlockFrac = regionFractionAbove(grid, size, lane.xStart, lane.xEnd, eyeStart, eyeEnd, 0.42f)
@@ -737,7 +741,7 @@ class OnDeviceSafetyEngine(
                     val isNearBarrier = eyeMed >= 0.48f && eyeP80 >= 0.52f
                     found.add(
                         ZoneDetection(
-                            ElevationTier.EYE_LEVEL,
+                            midBandTier,
                             lane,
                             isNear = isNearBarrier,
                             score = eyeP80.coerceAtLeast(0.70f),
@@ -774,10 +778,11 @@ class OnDeviceSafetyEngine(
                             contourTarget = eyeTarget
                         )
                     )
+                    addedEyeAhead = true
                 }
             }
 
-            // 3. Knee-Level band (single-lane protrusion OR wide multi-lane sofa/bench plateau)
+            // 3. Knee-Level band (single-lane protrusion, wide multi-lane sofa/car body plateau)
             if (aimZone == CameraAimZone.FORWARD_PATH) {
                 val kneeP80 = regionPercentile(grid, size, lane.xStart, lane.xEnd, kneeStart, kneeEnd, 0.80f)
                 val otherLaneMed = when (lane) {
@@ -811,10 +816,14 @@ class OnDeviceSafetyEngine(
                         (kneeEnd - 22).coerceAtLeast(kneeStart), kneeEnd,
                         0.50f
                     )
-                    val isWideFurniturePlateau = kneeP80 >= 0.56f &&
+                    val isWideFurniturePlateau = (kneeP80 >= 0.56f &&
                         kneeMed >= 0.48f &&
                         (kneeMed - globalFarAnchor) >= 0.25f &&
-                        abs(kneeLower - kneeUpper) <= 0.14f
+                        abs(kneeLower - kneeUpper) <= 0.14f) ||
+                        (kneeP80 >= 0.44f &&
+                            kneeMed >= 0.40f &&
+                            (kneeMed - globalFarAnchor) >= 0.24f &&
+                            abs(kneeLower - kneeUpper) <= 0.10f)
                     if (isWideFurniturePlateau) {
                         found.add(
                             ZoneDetection(
@@ -825,6 +834,29 @@ class OnDeviceSafetyEngine(
                                 contourTarget = kneeTarget
                             )
                         )
+                    } else if (!addedEyeAhead) {
+                        // Wide vehicle / low barrier straddling eye-knee boundary
+                        val midStart = (eyeStart + 32).coerceAtMost(eyeEnd - 8)
+                        val midEnd = (kneeEnd - 10).coerceAtLeast(midStart + 36)
+                        val midBodyMed = regionPercentile(grid, size, lane.xStart, lane.xEnd, midStart, midEnd, 0.50f)
+                        val midBodyP80 = regionPercentile(grid, size, lane.xStart, lane.xEnd, midStart, midEnd, 0.80f)
+                        val midUpper = regionPercentile(grid, size, lane.xStart, lane.xEnd, midStart, midStart + 20, 0.50f)
+                        val midLower = regionPercentile(grid, size, lane.xStart, lane.xEnd, midEnd - 20, midEnd, 0.50f)
+                        if (midBodyMed >= 0.38f &&
+                            midBodyP80 >= 0.48f &&
+                            (midBodyMed - globalFarAnchor) >= 0.26f &&
+                            abs(midLower - midUpper) <= 0.16f
+                        ) {
+                            found.add(
+                                ZoneDetection(
+                                    ElevationTier.KNEE,
+                                    Lane.AHEAD,
+                                    isNear = midBodyMed >= 0.52f,
+                                    score = midBodyP80,
+                                    contourTarget = ContourRegionTarget(lane.xStart, lane.xEnd, midStart, midEnd, groundMaxY = 224)
+                                )
+                            )
+                        }
                     }
                 }
             }
@@ -940,19 +972,21 @@ class OnDeviceSafetyEngine(
     }
 
     /**
-     * Detects parallel horizontal step lines across 3 narrow center strips (works under slight camera roll
-     * and dim indoor lighting without triggering on uniform pavement or single shadows).
+     * Detects parallel horizontal step lines across 3 narrow center strips by averaging row luminance
+     * across each strip first (canceling grain/asphalt noise) and measuring 2px step-edge contrast
+     * (preserving blurred indoor stair nosings).
      */
     fun detectParallelStepLines(bitmap: Bitmap): Boolean {
         val width = bitmap.width
         val height = bitmap.height
         if (width < 32 || height < 32) return false
 
-        val startY = (height * 0.42).toInt()
-        val endY = (height * 0.90).toInt().coerceAtMost(height - 3)
-        if (endY - startY < 16) return false
+        val startY = (height * 0.30).toInt()
+        val endY = (height * 0.90).toInt().coerceAtMost(height - 4)
+        val rows = endY - startY
+        if (rows < 20) return false
 
-        val minPeakSpacing = (height * 0.025).toInt().coerceAtLeast(4)
+        val minPeakSpacing = (height * 0.030).toInt().coerceAtLeast(4)
         val stripRanges = arrayOf(
             (width * 0.28).toInt() to (width * 0.42).toInt(),
             (width * 0.43).toInt() to (width * 0.57).toInt(),
@@ -962,33 +996,37 @@ class OnDeviceSafetyEngine(
         var stripsWithSteps = 0
         for ((sx0, sx1) in stripRanges) {
             val xStep = ((sx1 - sx0) / 10).coerceAtLeast(1)
-            val grads = DoubleArray(endY - startY)
+            val rowLum = DoubleArray(rows)
             var lumSum = 0.0
-            var lumCount = 0
 
-            for (idx in grads.indices) {
+            for (idx in 0 until rows) {
                 val y = startY + idx
-                var rowGrad = 0.0
+                var rowSum = 0.0
                 var count = 0
                 var x = sx0
                 while (x < sx1) {
-                    val p1 = getLuminance(bitmap[x, y])
-                    val p2 = getLuminance(bitmap[x, y + 1])
-                    rowGrad += abs(p1 - p2)
-                    lumSum += p1
-                    lumCount++
+                    rowSum += getLuminance(bitmap[x, y])
                     count++
                     x += xStep
                 }
-                grads[idx] = if (count > 0) rowGrad / count else 0.0
+                val avgRow = if (count > 0) rowSum / count else 0.0
+                rowLum[idx] = avgRow
+                lumSum += avgRow
             }
 
-            val meanLum = if (lumCount > 0) lumSum / lumCount else 100.0
-            val peakThreshold = (8.5 + meanLum * 0.075).coerceIn(10.0, 22.0)
+            val grads = DoubleArray(rows)
+            for (idx in 1 until rows - 3) {
+                val upperBand = (rowLum[idx - 1] + rowLum[idx]) * 0.5
+                val lowerBand = (rowLum[idx + 2] + rowLum[idx + 3]) * 0.5
+                grads[idx] = abs(upperBand - lowerBand)
+            }
+
+            val meanLum = lumSum / rows
+            val peakThreshold = (5.5 + meanLum * 0.025).coerceIn(6.0, 10.5)
 
             var peaks = 0
             var lastPeakIdx = -minPeakSpacing
-            for (i in 2 until grads.size - 2) {
+            for (i in 2 until rows - 4) {
                 val curr = grads[i]
                 if (curr > peakThreshold &&
                     curr >= grads[i - 1] &&
@@ -1057,7 +1095,7 @@ class OnDeviceSafetyEngine(
         val avgMid = midLum / count
         val avgLower = lowerLum / count
 
-        return avgMid < avgLower * 0.75 || avgMid < 30.0
+        return avgMid < avgLower * 0.62 || avgMid < 24.0
     }
 
     private fun regionMean(grid: FloatArray, size: Int, x0: Int, x1: Int, y0: Int, y1: Int): Float {

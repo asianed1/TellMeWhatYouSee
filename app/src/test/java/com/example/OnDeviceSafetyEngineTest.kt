@@ -688,6 +688,72 @@ class OnDeviceSafetyEngineTest {
         assertEquals("Depth sensor unavailable. Use caution.", output.assessment.spokenAlert)
         assertTrue(output.debugSummary.contains("DAv2 Err:test failure"))
     }
+
+    @Test
+    fun `soft glare-washed ascending stairs in GROUND_NEAR trigger stairs going up instead of eye-level side wall`() {
+        val grid = buildClearWalkingDepthGrid()
+        // Side stairwell wall in LEFT lane near top, while stairs slope away smoothly in AHEAD
+        for (y in 80 until 140) {
+            for (x in 16 until 84) {
+                grid[y * gridSize + x] = 0.72f
+            }
+        }
+        val depthMap = DepthMapResult(depthGrid = grid, size = gridSize, rawRange = 0.75f, modelName = "MiDaS")
+
+        // Washed-out indoor wooden stairs with 2px soft step transitions and brighter bottom glare
+        val bitmap = Bitmap.createBitmap(256, 256, Bitmap.Config.ARGB_8888)
+        bitmap.eraseColor(Color.rgb(188, 184, 178))
+        for (y in 84 until 220 step 20) {
+            for (x in 64 until 192) {
+                if (y < 256) bitmap.setPixel(x, y, Color.rgb(174, 170, 164))
+                if (y + 1 < 256) bitmap.setPixel(x, y + 1, Color.rgb(162, 158, 152))
+                if (y + 2 < 256) bitmap.setPixel(x, y + 2, Color.rgb(166, 162, 156))
+            }
+        }
+
+        val result = engine.analyzeDepthMap(depthMap, bitmap, CameraAimZone.GROUND_NEAR, pitchDegrees = -22f)
+
+        assertEquals(HazardSeverity.CAUTION, result.severity)
+        assertTrue("Washed-out ascending wooden stairs must set hasStairsUp", result.hasStairsUp)
+        assertEquals("Possible stairs going up, near ahead.", result.spokenAlert)
+    }
+
+    @Test
+    fun `ground-aimed scan does not mislabel protruding obstacle as eye-level hazard`() {
+        val grid = buildClearWalkingDepthGrid()
+        for (y in 90 until 180) {
+            for (x in 92 until 164) {
+                grid[y * gridSize + x] = 0.86f
+            }
+        }
+        val depthMap = DepthMapResult(depthGrid = grid, size = gridSize, rawRange = 0.80f, modelName = "MiDaS")
+
+        val result = engine.analyzeDepthMap(depthMap, null, CameraAimZone.GROUND_NEAR, pitchDegrees = -19f)
+
+        assertEquals(HazardSeverity.IMMINENT_DANGER, result.severity)
+        assertFalse(
+            "Downward ground scan must not report eye-level hazard",
+            result.spokenAlert?.contains("eye-level") == true
+        )
+    }
+
+    @Test
+    fun `wide obstacle straddling mid-frame eye-knee boundary triggers ahead barrier warning`() {
+        val grid = buildClearWalkingDepthGrid()
+        // Night sky / open upper half (y < 94) stays far (0.05..0.15), while vehicle body spans y=94..176
+        for (y in 94 until 176) {
+            for (x in 16 until 240) {
+                grid[y * gridSize + x] = 0.44f
+            }
+        }
+        val depthMap = DepthMapResult(depthGrid = grid, size = gridSize, rawRange = 0.85f, modelName = "MiDaS")
+
+        val result = engine.analyzeDepthMap(depthMap, null, CameraAimZone.FORWARD_PATH, pitchDegrees = -11f)
+
+        assertTrue(result.severity != HazardSeverity.SAFE)
+        assertTrue(
+            "Wide mid-frame barrier should be detected in center ahead lane",
+            result.obstacles.any { it.direction == "straight ahead" }
+        )
+    }
 }
-
-

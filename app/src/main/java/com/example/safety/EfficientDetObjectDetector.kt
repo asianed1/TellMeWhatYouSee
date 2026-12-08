@@ -7,7 +7,6 @@ import android.graphics.Paint
 import android.graphics.Rect
 import android.util.Log
 import androidx.core.graphics.createBitmap
-import com.google.ai.edge.litert.Accelerator
 import com.google.ai.edge.litert.CompiledModel
 import com.google.ai.edge.litert.TensorBuffer
 import java.io.Closeable
@@ -119,17 +118,14 @@ class EfficientDetObjectDetector(
         if (compiledModel != null) return true
 
         return try {
-            labels = context.assets.open(LABELS_ASSET_NAME).bufferedReader().use { it.readLines() }
-            val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
-            val model = try {
-                val options = CompiledModel.Options(Accelerator.CPU).apply {
-                    cpuOptions = CompiledModel.CpuOptions(numThreads = threads)
+            labels = runCatching {
+                context.assets.open(LABELS_ASSET_NAME).bufferedReader().use { reader ->
+                    reader.readLines().filter { it.isNotEmpty() }
                 }
-                CompiledModel.create(context.assets, MODEL_ASSET_NAME, options)
-            } catch (optErr: Throwable) {
-                Log.w(TAG, "EfficientDet CPU options create failed, retrying default CPU options", optErr)
-                CompiledModel.create(context.assets, MODEL_ASSET_NAME)
-            }
+            }.getOrNull()?.takeIf { it.size >= NUM_CLASSES } ?: COCO_LABELS
+
+            val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
+            val model = LiteRtModelLoader.loadModel(context, MODEL_ASSET_NAME, threads)
 
             try {
                 inputBuffers = model.createInputBuffers(SERVING_SIGNATURE)
@@ -412,6 +408,21 @@ class EfficientDetObjectDetector(
             "dog", "cat", "backpack", "umbrella", "handbag", "suitcase",
             "chair", "couch", "potted plant", "bed", "dining table", "toilet",
             "tv", "refrigerator", "vase"
+        )
+
+        val COCO_LABELS = listOf(
+            "person", "bicycle", "car", "motorcycle", "airplane", "bus", "train", "truck", "boat",
+            "traffic light", "fire hydrant", "???", "stop sign", "parking meter", "bench",
+            "bird", "cat", "dog", "horse", "sheep", "cow", "elephant", "bear", "zebra", "giraffe",
+            "???", "backpack", "umbrella", "???", "???", "handbag", "tie", "suitcase",
+            "frisbee", "skis", "snowboard", "sports ball", "kite", "baseball bat", "baseball glove",
+            "skateboard", "surfboard", "tennis racket", "bottle", "???", "wine glass", "cup",
+            "fork", "knife", "spoon", "bowl", "banana", "apple", "sandwich", "orange",
+            "broccoli", "carrot", "hot dog", "pizza", "donut", "cake", "chair", "couch",
+            "potted plant", "bed", "???", "dining table", "???", "???", "toilet", "???", "tv",
+            "laptop", "mouse", "remote", "keyboard", "cell phone", "microwave", "oven", "toaster",
+            "sink", "refrigerator", "???", "book", "clock", "vase", "scissors", "teddy bear",
+            "hair drier", "toothbrush"
         )
     }
 }
